@@ -740,13 +740,14 @@ async def test_run_schedule_uploads_that_profile_and_platform(
     profile, store, monkeypatch
 ):
     seen: list[dict] = []
+    _write_days(profile, Platform.META, WEEK, 2)
 
     class FakeScheduler:
         def __init__(self, **kwargs):
             seen.append(kwargs)
 
         async def upload(self) -> None:
-            pass
+            _publish_all(seen[-1]["job_store"], profile, Platform.META, WEEK)
 
     monkeypatch.setattr(tasks, "PostingScheduler", FakeScheduler)
     job_id = tasks.schedule_job_id(profile, Platform.META, WEEK)
@@ -764,6 +765,7 @@ async def test_run_schedule_uploads_that_profile_and_platform(
             "platform_name": Platform.META,
             "publisher": "publisher-cls",
             "weeks": {WEEK},
+            "job_store": store,
         }
     ]
     assert store.status(job_id) is JobStatus.DONE
@@ -1066,12 +1068,14 @@ async def test_run_generate_image_records_an_image_failed_event(
 
 @pytest.mark.asyncio
 async def test_run_schedule_records_a_schedule_done_event(profile, store, monkeypatch):
+    _write_days(profile, Platform.META, WEEK, 1)
+
     class FakeScheduler:
         def __init__(self, **kwargs):
-            pass
+            self.job_store = kwargs["job_store"]
 
         async def upload(self) -> None:
-            pass
+            _publish_all(self.job_store, profile, Platform.META, WEEK)
 
     monkeypatch.setattr(tasks, "PostingScheduler", FakeScheduler)
     job_id = tasks.schedule_job_id(profile, Platform.META, WEEK)
@@ -1392,3 +1396,133 @@ async def test_run_story_job_status_is_done_after_a_successful_run(
     )
 
     assert store.status(tasks.story_job_id(profile, WEEK)) is JobStatus.DONE
+
+
+# ---------------- run_schedule + the per-day publications record ----------------
+
+
+def _write_days(profile, platform, week, days, upload_time="2000-01-01T10:00:00Z"):
+    """Lays out publications/{week}/day_N the way `DirectoryManager` does."""
+    for day in range(1, days + 1):
+        folder = tasks._publications_dir(profile, platform) / week / f"day_{day}"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "captions.txt").write_text(f"caption {day}", encoding="utf-8")
+        (folder / "upload_times.txt").write_text(upload_time, encoding="utf-8")
+        (folder / "pic.jpeg").write_bytes(b"jpeg")
+
+
+def _publish_all(job_store, profile, platform, week):
+    for folder in (tasks._publications_dir(profile, platform) / week).glob("day_*"):
+        job_store.mark_published(profile.name, platform, week, folder.name)
+
+
+class FakeMetaPublisher:
+    """Stands in for MetaPublisher: records captions, never touches the network."""
+
+    captions: list[str] = []
+
+    def __init__(self, profile):
+        pass
+
+    async def upload_publication(self, image_paths, caption, upload_time):
+        FakeMetaPublisher.captions.append(caption)
+        return {"instagram": {"id": f"ig-{caption}"}}
+
+
+def _schedule_job(profile, platform=Platform.META):
+    return Job(
+        id=tasks.schedule_job_id(profile, platform, WEEK),
+        payload=tasks.ProfileJob(profile=profile, platform=platform, week=WEEK),
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_schedule_fails_and_names_the_days_left_unpublished(
+    profile, store, monkeypatch
+):
+    _write_days(profile, Platform.META, WEEK, 3)
+
+    class HalfScheduler:
+        def __init__(self, **kwargs):
+            self.job_store = kwargs["job_store"]
+
+        async def upload(self) -> None:
+            self.job_store.mark_published(profile.name, Platform.META, WEEK, "day_1")
+            self.job_store.mark_publishing(profile.name, Platform.META, WEEK, "day_2")
+            self.job_store.mark_publication_failed(
+                profile.name, Platform.META, WEEK, "day_2", "meta is down"
+            )
+
+    monkeypatch.setattr(tasks, "PostingScheduler", HalfScheduler)
+    job = _schedule_job(profile)
+    store.create(job.id, JobType.SCHEDULE, profile.name, Platform.META)
+
+    with pytest.raises(tasks.PublicationIncomplete):
+        await tasks.run_schedule(job, store, publisher="publisher-cls", run_id="run1")
+
+    assert store.status(job.id) is JobStatus.FAILED
+    events = _events(store, JobType.SCHEDULE)
+    assert [e["kind"] for e in events] == ["schedule_failed"]
+    assert "day_2, day_3" in events[0]["detail"]["error"]
+
+
+@pytest.mark.asyncio
+async def test_run_schedule_fails_when_the_week_has_no_day_folders(profile, store):
+    job = _schedule_job(profile)
+    store.create(job.id, JobType.SCHEDULE, profile.name, Platform.META)
+
+    with pytest.raises(tasks.PublicationIncomplete):
+        await tasks.run_schedule(job, store, publisher=FakeMetaPublisher, run_id="run1")
+
+    assert store.status(job.id) is JobStatus.FAILED
+
+
+@pytest.mark.asyncio
+async def test_a_schedule_killed_mid_week_does_not_publish_its_days_again(
+    profile, store
+):
+    """The restart bug this record exists for: a `schedule` left `running`
+    is enqueued again by the next `jobs run`; it must only publish the days
+    that had not gone out yet."""
+    FakeMetaPublisher.captions = []
+    _write_days(profile, Platform.META, WEEK, 3)
+    job = _schedule_job(profile)
+    store.create(job.id, JobType.SCHEDULE, profile.name, Platform.META)
+    store.mark_running(job.id)
+    store.mark_published(profile.name, Platform.META, WEEK, "day_1", "ig-1")
+    store.mark_published(profile.name, Platform.META, WEEK, "day_2", "ig-2")
+
+    assert (
+        store.create(job.id, JobType.SCHEDULE, profile.name, Platform.META)
+        is JobStatus.RUNNING
+    )
+    await tasks.run_schedule(job, store, publisher=FakeMetaPublisher, run_id="run1")
+
+    assert FakeMetaPublisher.captions == ["caption 3"]
+    assert store.status(job.id) is JobStatus.DONE
+    assert store.published_days(profile.name, Platform.META, WEEK) == {
+        "day_1",
+        "day_2",
+        "day_3",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_replanned_week_skips_the_days_it_already_published(profile, store):
+    """A re-plan changes the planning hash, so `create` resets the `schedule`
+    to pending; the days already published are still skipped because the
+    record's key has no hash in it."""
+    FakeMetaPublisher.captions = []
+    _write_days(profile, Platform.META, WEEK, 2)
+    job = _schedule_job(profile)
+    store.create(job.id, JobType.SCHEDULE, profile.name, Platform.META, "plan-a")
+    store.mark_done(job.id)
+    store.mark_published(profile.name, Platform.META, WEEK, "day_1", "ig-1")
+
+    assert (
+        store.create(job.id, JobType.SCHEDULE, profile.name, Platform.META, "plan-b")
+        is JobStatus.PENDING
+    )
+    await tasks.run_schedule(job, store, publisher=FakeMetaPublisher, run_id="run1")
+
+    assert FakeMetaPublisher.captions == ["caption 2"]

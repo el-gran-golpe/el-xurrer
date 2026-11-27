@@ -724,6 +724,38 @@ async def _enqueue_schedule(
     )
 
 
+class PublicationIncomplete(Exception):
+    """A `schedule` job ended with days of its week not published."""
+
+
+def _raise_if_unpublished(store: JobStore, payload: ProfileJob) -> None:
+    """
+    Fails the `schedule` job unless every `day_N` folder of its week is
+    `published` in the store. `PostingScheduler` logs and moves on when a day
+    fails (or its folder is invalid), so without this check the job would
+    end `done` with posts missing; `failed` makes the next `jobs run` retry
+    it (`JobStore.create` resets `failed` to `pending`), and the store skips
+    the days already out.
+    """
+    week_folder = _publications_dir(payload.profile, payload.platform) / payload.week
+    days = (
+        {p.name for p in week_folder.glob("day_*") if p.is_dir()}
+        if week_folder.is_dir()
+        else set()
+    )
+    if not days:
+        raise PublicationIncomplete(f"No day folders to publish under {week_folder}")
+    missing = sorted(
+        days
+        - store.published_days(payload.profile.name, payload.platform, payload.week)
+    )
+    if missing:
+        raise PublicationIncomplete(
+            f"Not published for {payload.profile.name} {payload.platform.value} "
+            f"week {payload.week}: {', '.join(missing)}"
+        )
+
+
 async def run_schedule(
     job: Job, store: JobStore, publisher: Publisher, run_id: str
 ) -> None:
@@ -733,6 +765,12 @@ async def run_schedule(
     clears `outputs/`, so older week folders (including a legacy `week_1`)
     can still be sitting under `publications/` with past-due upload times
     that `PostingScheduler` would otherwise publish again immediately.
+
+    It passes `store` as the `PostingScheduler`'s `job_store`, so a day
+    already published is never published again: not when a `schedule` left
+    `running` by a killed process is enqueued again, and not when a re-plan
+    resets the job to `pending`. The job only ends `done` once every day of
+    its week is published (`_raise_if_unpublished`).
     """
     payload: ProfileJob = job.payload
     try:
@@ -742,7 +780,9 @@ async def run_schedule(
                 platform_name=payload.platform,
                 publisher=publisher,
                 weeks={payload.week},
+                job_store=store,
             ).upload()
+            _raise_if_unpublished(store, payload)
     except Exception as e:
         store.record_event(
             run_id,
