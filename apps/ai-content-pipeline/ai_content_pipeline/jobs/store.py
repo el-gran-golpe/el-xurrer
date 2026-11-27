@@ -31,6 +31,17 @@ class JobStatus(str, Enum):
     FAILED = "failed"
 
 
+class PublicationStatus(str, Enum):
+    """
+    Status of one published day in the `publications` table. Kept in sync
+    with its CHECK constraint in schema.sql.
+    """
+
+    PUBLISHING = "publishing"
+    PUBLISHED = "published"
+    FAILED = "failed"
+
+
 class JobEventKind(str, Enum):
     """
     What happened to one DAG node during one `jobs run`, recorded in
@@ -247,6 +258,123 @@ class JobStore:
         ).fetchone()[0]
         self._conn.commit()
         return int(remaining)
+
+    # ---------------- publications (one row per published day) ----------------
+
+    def publication(
+        self, profile: str, platform: Platform, week: str, day: str
+    ) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT status, platform_post_id, attempts, error, note, updated_at "
+            "FROM publications "
+            "WHERE profile = ? AND platform = ? AND week = ? AND day = ?",
+            (profile, platform.value, week, day),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "status": row[0],
+            "platform_post_id": row[1],
+            "attempts": row[2],
+            "error": row[3],
+            "note": row[4],
+            "updated_at": row[5],
+        }
+
+    def publication_status(
+        self, profile: str, platform: Platform, week: str, day: str
+    ) -> PublicationStatus | None:
+        row = self.publication(profile, platform, week, day)
+        return PublicationStatus(row["status"]) if row else None
+
+    def published_days(self, profile: str, platform: Platform, week: str) -> set[str]:
+        """The day folder names (`day_N`) of `week` already `published`."""
+        rows = self._conn.execute(
+            "SELECT day FROM publications "
+            "WHERE profile = ? AND platform = ? AND week = ? AND status = ?",
+            (profile, platform.value, week, PublicationStatus.PUBLISHED.value),
+        ).fetchall()
+        return {r[0] for r in rows}
+
+    def mark_publishing(
+        self, profile: str, platform: Platform, week: str, day: str
+    ) -> None:
+        """Written right before the platform API call; counts one attempt."""
+        self._upsert_publication(
+            profile,
+            platform,
+            week,
+            day,
+            PublicationStatus.PUBLISHING,
+            attempts_increment=1,
+        )
+
+    def mark_published(
+        self,
+        profile: str,
+        platform: Platform,
+        week: str,
+        day: str,
+        platform_post_id: str | None = None,
+        note: str | None = None,
+    ) -> None:
+        self._upsert_publication(
+            profile,
+            platform,
+            week,
+            day,
+            PublicationStatus.PUBLISHED,
+            platform_post_id=platform_post_id,
+            note=note,
+        )
+
+    def mark_publication_failed(
+        self, profile: str, platform: Platform, week: str, day: str, error: str
+    ) -> None:
+        self._upsert_publication(
+            profile, platform, week, day, PublicationStatus.FAILED, error=error
+        )
+
+    def _upsert_publication(
+        self,
+        profile: str,
+        platform: Platform,
+        week: str,
+        day: str,
+        status: PublicationStatus,
+        *,
+        platform_post_id: str | None = None,
+        error: str | None = None,
+        note: str | None = None,
+        attempts_increment: int = 0,
+    ) -> None:
+        # `platform_post_id`/`note` are kept when a later write has none
+        # (COALESCE), `error` always reflects the latest write.
+        self._conn.execute(
+            "INSERT INTO publications "
+            "(profile, platform, week, day, status, platform_post_id, attempts, "
+            "error, note, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (profile, platform, week, day) DO UPDATE SET "
+            "status = excluded.status, "
+            "platform_post_id = COALESCE(excluded.platform_post_id, platform_post_id), "
+            "attempts = attempts + excluded.attempts, "
+            "error = excluded.error, "
+            "note = COALESCE(excluded.note, note), "
+            "updated_at = excluded.updated_at",
+            (
+                profile,
+                platform.value,
+                week,
+                day,
+                status.value,
+                platform_post_id,
+                attempts_increment,
+                error,
+                note,
+                _now(),
+            ),
+        )
+        self._conn.commit()
 
     # ---------------- run lifecycle + events ----------------
 
