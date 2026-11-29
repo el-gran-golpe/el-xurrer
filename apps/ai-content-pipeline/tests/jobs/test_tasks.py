@@ -1,5 +1,5 @@
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -17,7 +17,7 @@ from conftest import (
 from ai_content_pipeline.generation.publications_generator import ImageSpec
 from ai_content_pipeline.jobs import tasks
 from ai_content_pipeline.jobs.queue import Job
-from ai_content_pipeline.jobs.store import JobStatus, JobType
+from ai_content_pipeline.jobs.store import JobStatus, JobType, PublicationStatus
 from ai_content_pipeline.llm.utils.utils import planning_week_start
 from ai_content_pipeline.planning import planning_manager as planning_manager_module
 from ai_content_pipeline.planning.planning_manager import PlanOutcome
@@ -1526,3 +1526,103 @@ async def test_a_replanned_week_skips_the_days_it_already_published(profile, sto
     await tasks.run_schedule(job, store, publisher=FakeMetaPublisher, run_id="run1")
 
     assert FakeMetaPublisher.captions == ["caption 2"]
+
+
+# ---------------- seed_publications (temporary, removed in phase 1d) ----------------
+
+NOW = datetime(2026, 11, 27, 12, 0, tzinfo=timezone.utc)
+
+
+def _write_upload_times(profile, platform, week, upload_times):
+    for day, upload_time in enumerate(upload_times, start=1):
+        folder = tasks._publications_dir(profile, platform) / week / f"day_{day}"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "upload_times.txt").write_text(upload_time, encoding="utf-8")
+
+
+def _schedule_with_status(store, profile, platform, week, status):
+    job_id = tasks.schedule_job_id(profile, platform, week)
+    store.create(job_id, JobType.SCHEDULE, profile.name, platform)
+    if status is JobStatus.RUNNING:
+        store.mark_running(job_id)
+    elif status is JobStatus.DONE:
+        store.mark_done(job_id)
+
+
+def test_seed_publications_records_past_due_days_of_started_schedules(profile, store):
+    week = "2026-11-23"
+    _write_upload_times(
+        profile,
+        Platform.META,
+        week,
+        ["2026-11-23T18:00:00Z", "2026-11-26T18:00:00Z", "2026-11-28T18:00:00Z"],
+    )
+    _schedule_with_status(store, profile, Platform.META, week, JobStatus.RUNNING)
+
+    seeded = tasks.seed_publications(store, [profile], now=NOW)
+
+    assert seeded == [
+        ("haru", Platform.META, week, "day_1"),
+        ("haru", Platform.META, week, "day_2"),
+    ]
+    assert store.published_days("haru", Platform.META, week) == {"day_1", "day_2"}
+    row = store.publication("haru", Platform.META, week, "day_1")
+    assert row["note"] == "seeded"
+    assert row["platform_post_id"] is None
+    assert store.publication_status("haru", Platform.META, week, "day_3") is None
+
+
+def test_seed_publications_ignores_weeks_whose_schedule_never_started(profile, store):
+    """A pending `schedule` (e.g. after `--skip-schedule`) never published
+    anything: marking its past days would lose them."""
+    week = "2026-11-23"
+    _write_upload_times(profile, Platform.FANVUE, week, ["2026-11-23T18:00:00Z"])
+    _schedule_with_status(store, profile, Platform.FANVUE, week, JobStatus.PENDING)
+
+    assert tasks.seed_publications(store, [profile], now=NOW) == []
+    assert store.published_days("haru", Platform.FANVUE, week) == set()
+
+
+def test_seed_publications_never_overwrites_a_day_that_already_has_a_row(
+    profile, store
+):
+    week = "2026-11-23"
+    _write_upload_times(
+        profile, Platform.META, week, ["2026-11-23T18:00:00Z", "2026-11-24T18:00:00Z"]
+    )
+    _schedule_with_status(store, profile, Platform.META, week, JobStatus.DONE)
+    store.mark_publishing("haru", Platform.META, week, "day_1")
+
+    first = tasks.seed_publications(store, [profile], now=NOW)
+    second = tasks.seed_publications(store, [profile], now=NOW)
+
+    assert first == [("haru", Platform.META, week, "day_2")]
+    assert second == []
+    assert (
+        store.publication_status("haru", Platform.META, week, "day_1")
+        is PublicationStatus.PUBLISHING
+    )
+
+
+def test_seed_publications_marks_every_fanvue_day_already_scheduled(profile, store):
+    """The old code sent the whole Fanvue week at once (future days with
+    `publishAt`), so a started Fanvue schedule has every day already on
+    Fanvue: seeding only the past days would schedule the future ones twice."""
+    week = "2026-11-23"
+    _write_upload_times(
+        profile,
+        Platform.FANVUE,
+        week,
+        ["2026-11-23T18:00:00Z", "2026-11-28T18:00:00Z"],
+    )
+    _schedule_with_status(store, profile, Platform.FANVUE, week, JobStatus.DONE)
+
+    seeded = tasks.seed_publications(store, [profile], now=NOW)
+
+    assert seeded == [
+        ("haru", Platform.FANVUE, week, "day_1"),
+        ("haru", Platform.FANVUE, week, "day_2"),
+    ]
+    assert store.publication("haru", Platform.FANVUE, week, "day_2")["note"] == (
+        "seeded"
+    )
