@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Iterator, Type, Union
 
@@ -724,6 +724,38 @@ async def _enqueue_schedule(
     )
 
 
+class PublicationIncomplete(Exception):
+    """A `schedule` job ended with days of its week not published."""
+
+
+def _raise_if_unpublished(store: JobStore, payload: ProfileJob) -> None:
+    """
+    Fails the `schedule` job unless every `day_N` folder of its week is
+    `published` in the store. `PostingScheduler` logs and moves on when a day
+    fails (or its folder is invalid), so without this check the job would
+    end `done` with posts missing; `failed` makes the next `jobs run` retry
+    it (`JobStore.create` resets `failed` to `pending`), and the store skips
+    the days already out.
+    """
+    week_folder = _publications_dir(payload.profile, payload.platform) / payload.week
+    days = (
+        {p.name for p in week_folder.glob("day_*") if p.is_dir()}
+        if week_folder.is_dir()
+        else set()
+    )
+    if not days:
+        raise PublicationIncomplete(f"No day folders to publish under {week_folder}")
+    missing = sorted(
+        days
+        - store.published_days(payload.profile.name, payload.platform, payload.week)
+    )
+    if missing:
+        raise PublicationIncomplete(
+            f"Not published for {payload.profile.name} {payload.platform.value} "
+            f"week {payload.week}: {', '.join(missing)}"
+        )
+
+
 async def run_schedule(
     job: Job, store: JobStore, publisher: Publisher, run_id: str
 ) -> None:
@@ -733,6 +765,12 @@ async def run_schedule(
     clears `outputs/`, so older week folders (including a legacy `week_1`)
     can still be sitting under `publications/` with past-due upload times
     that `PostingScheduler` would otherwise publish again immediately.
+
+    It passes `store` as the `PostingScheduler`'s `job_store`, so a day
+    already published is never published again: not when a `schedule` left
+    `running` by a killed process is enqueued again, and not when a re-plan
+    resets the job to `pending`. The job only ends `done` once every day of
+    its week is published (`_raise_if_unpublished`).
     """
     payload: ProfileJob = job.payload
     try:
@@ -742,7 +780,9 @@ async def run_schedule(
                 platform_name=payload.platform,
                 publisher=publisher,
                 weeks={payload.week},
+                job_store=store,
             ).upload()
+            _raise_if_unpublished(store, payload)
     except Exception as e:
         store.record_event(
             run_id,
@@ -764,3 +804,67 @@ async def run_schedule(
         payload.week,
         JobEventKind.SCHEDULE_DONE,
     )
+
+
+def seed_publications(
+    store: JobStore, profiles: list[Profile], now: datetime
+) -> list[tuple[str, Platform, str, str]]:
+    """
+    TEMPORARY — remove in EGG-164 phase 1d, once the first deploy of the
+    per-day publications record is verified on the NAS (see the
+    `jobs seed-publications` command).
+
+    The publications table starts empty on the first deploy, so a `schedule`
+    left `running` by the old code would publish its past days again. This
+    marks those days as `published` (note `seeded`, no platform id) without
+    calling any API: for every `schedule` job `running` or `done` (weeks the
+    old code already started publishing), each `day_N` that has no row yet
+    and is already on the platform — on Meta, whose old `schedule` slept
+    until each `upload_time`, the days whose `upload_time` is before `now`;
+    on Fanvue, whose old `schedule` sent the whole week at once (future days
+    with `publishAt`), every day. A `pending` schedule never published
+    anything, so its weeks are left alone. Returns what it seeded.
+    """
+    by_name = {p.name: p for p in profiles}
+    seeded: list[tuple[str, Platform, str, str]] = []
+    for job in store.all_jobs():
+        if job["type"] != JobType.SCHEDULE.value or job["status"] not in (
+            JobStatus.RUNNING.value,
+            JobStatus.DONE.value,
+        ):
+            continue
+        parsed = parse_job_id(job["id"])
+        profile = by_name.get(parsed.profile)
+        if profile is None or parsed.week == "unknown":
+            logger.warning("Not seeding {}: unknown profile or week", job["id"])
+            continue
+        platform = Platform(parsed.platform)
+        week_folder = _publications_dir(profile, platform) / parsed.week
+        for day_folder in sorted(p for p in week_folder.glob("day_*") if p.is_dir()):
+            if (
+                store.publication_status(
+                    profile.name, platform, parsed.week, day_folder.name
+                )
+                is not None
+            ):
+                continue
+            try:
+                upload_time = datetime.fromisoformat(
+                    (day_folder / "upload_times.txt")
+                    .read_text(encoding="utf-8")
+                    .strip()
+                    .replace("Z", "+00:00")
+                )
+            except (OSError, ValueError) as err:
+                logger.warning("Not seeding {}: {}", day_folder, err)
+                continue
+            if upload_time.tzinfo is None:
+                # Naive times are local, as in `PostingScheduler`.
+                upload_time = upload_time.astimezone()
+            if platform is Platform.META and upload_time >= now:
+                continue
+            store.mark_published(
+                profile.name, platform, parsed.week, day_folder.name, note="seeded"
+            )
+            seeded.append((profile.name, platform, parsed.week, day_folder.name))
+    return seeded

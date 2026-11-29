@@ -11,6 +11,7 @@
 --   kind     <-> JobEventKind (jobs/store.py)
 --   outcome  <-> the 'success'/'failed' strings jobs/commands/jobs.py passes
 --                to JobStore.finish_run
+--   publications.status <-> PublicationStatus (jobs/store.py)
 --
 -- `JobStore` rebuilds `jobs`/`job_events` (via rename -> recreate -> copy ->
 -- drop) whenever it opens a DB whose `jobs` table predates the 'story' type,
@@ -87,3 +88,27 @@ CREATE TABLE IF NOT EXISTS job_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_job_events_run_id ON job_events (run_id);
+
+-- One row per published (or being published) day: the per-day record that
+-- keeps `jobs run` from publishing a day twice or losing one. Keyed by
+-- profile+platform+week+day (the `publications/{week}/day_N` folder names),
+-- deliberately without any params hash: a re-plan resets the `schedule` job,
+-- but the days it already published keep their row and are skipped.
+-- `publishing` is written right before the API call and `published`/`failed`
+-- right after, so a process killed in between leaves `publishing`, which is
+-- retried (at least once: a small chance of a duplicate over a lost post).
+CREATE TABLE IF NOT EXISTS publications (
+    profile TEXT NOT NULL,
+    platform TEXT NOT NULL CHECK (platform IN ('meta', 'fanvue')),
+    week TEXT NOT NULL,
+    day TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('publishing', 'published', 'failed')),
+    -- Meta's Instagram media id or Fanvue's post uuid; NULL when unknown
+    -- (e.g. a day recorded by the temporary `jobs seed-publications`).
+    platform_post_id TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    note TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile, platform, week, day)
+);
