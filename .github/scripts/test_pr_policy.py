@@ -5,7 +5,7 @@ import pytest
 import pr_policy as policy
 
 REPO = "el-gran-golpe/el-xurrer"
-HEAD = "a" * 40
+HEAD   =    "a"    *   40
 PR = {
     "number": 27,
     "head": {"sha": HEAD},
