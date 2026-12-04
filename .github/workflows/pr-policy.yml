@@ -28,6 +28,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       (github.event_name != 'check_run' || github.event.check_run.app.id == 347564)
     runs-on: ubuntu-latest
+    environment: pr-policy
     timeout-minutes: 10
     concurrency:
       group: verify-main-prs
@@ -36,16 +37,24 @@ jobs:
       contents: read
       checks: read
       pull-requests: read
-      statuses: write
+      statuses: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/heads/main
           persist-credentials: false
           sparse-checkout: .github/scripts
+      - name: Mint a repository-scoped status token
+        id: publisher
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.PR_POLICY_CLIENT_ID }}
+          private-key: ${{ secrets.PR_POLICY_PRIVATE_KEY }}
+          permission-statuses: write
       - name: Check open PRs against live reviews and check runs
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_POLICY_STATUS_TOKEN: ${{ steps.publisher.outputs.token }}
         run: python3 -I .github/scripts/pr_policy.py check
 
   request:

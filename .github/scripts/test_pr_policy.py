@@ -16,6 +16,7 @@ BOT = {"login": "coderabbitai[bot]", "id": 136622811, "type": "Bot"}
 RUN = {
     "id": 1,
     "name": "CodeRabbit",
+    "details_url": f"https://app.coderabbit.ai/change-stack/{REPO}/pull/27",
     "app": {"id": 347564},
     "head_sha": HEAD,
     "pull_requests": [
@@ -115,9 +116,10 @@ def test_latest_incomplete_check_supersedes_a_completed_check(changes):
         {"app": {"id": 12}},
         {"name": "Another check"},
         {
+            "details_url": None,
             "pull_requests": [
                 {"number": 28, "url": f"https://api.github.com/repos/{REPO}/pulls/28"}
-            ]
+            ],
         },
         {
             "pull_requests": [],
@@ -215,21 +217,26 @@ def test_check_with_unavailable_app_cannot_hide_a_later_official_check():
     assert policy.pr_check(REPO, PR, [dict(RUN, app=None), RUN]) == RUN
 
 
-def test_status_with_unknown_creator_is_replaced(monkeypatch):
+@pytest.mark.parametrize("creator", [None, {"login": "github-actions[bot]"}])
+def test_status_from_another_source_is_replaced(monkeypatch, creator):
     unowned = {
         "context": "PR title",
         "state": "success",
         "description": "valid",
-        "creator": None,
+        "creator": creator,
     }
     monkeypatch.setenv("GITHUB_RUN_ID", "12")
     monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+    monkeypatch.setenv("PR_POLICY_STATUS_TOKEN", "test-publisher-token")
     with (
         patch.object(policy, "pages", return_value=[unowned]),
         patch.object(policy, "api") as api,
     ):
-        policy.publish(REPO, HEAD, "PR title", "success", "valid")
+        policy.publish(
+            REPO, HEAD, "PR title", "success", "valid", history={"PR title": unowned}
+        )
     assert api.call_args.kwargs["data"]["context"] == "PR title"
+    assert api.call_args.kwargs["token"] == "test-publisher-token"
 
 
 def test_title_api_failure_does_not_prevent_approval_revocation():
@@ -341,4 +348,68 @@ def test_manual_retry_of_a_skipped_request_is_idempotent_per_dispatch(monkeypatc
         for _ in range(2):
             policy.request_review(REPO, {"inputs": {"pr_number": "27"}})
     assert len(comments) == 2
-    assert comments[-1]["body"].startswith("@coderabbitai review\n")
+    assert comments[-1]["body"].startswith("@coderabbitai full review\n")
+
+
+def test_single_github_association_does_not_identify_a_review():
+    unknown = dict(RUN, details_url=None, id=2)
+    assert policy.pr_check(REPO, PR, [unknown, RUN]) is None
+
+
+def test_policy_never_uses_the_workflow_token_to_publish(monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "test-read-token")
+    monkeypatch.delenv("PR_POLICY_STATUS_TOKEN", raising=False)
+    monkeypatch.setenv("GITHUB_RUN_ID", "12")
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+    with (
+        patch.object(policy, "pages", return_value=[]),
+        patch.object(policy, "api") as api,
+    ):
+        with pytest.raises(RuntimeError, match="publisher"):
+            policy.publish(REPO, HEAD, "PR title", "success", "valid", history={})
+    api.assert_not_called()
+
+
+def test_invalid_title_is_published_before_restoring_approval(monkeypatch):
+    pr = dict(PR, title="Invalid title")
+    operations = []
+
+    def record(repo, head, context, state, description, **kwargs):
+        operations.append((context, state))
+
+    with (
+        patch.object(policy, "reviews_for", return_value=[REVIEW]),
+        patch.object(policy, "checks_for", return_value=[RUN]),
+        patch.object(policy, "open_prs", return_value=[pr]),
+        patch.object(policy, "publish", side_effect=record),
+    ):
+        policy.check_head(REPO, HEAD, [pr], invalidate=True)
+    assert operations.index(("PR title", "failure")) < operations.index(
+        ("CodeRabbit approval", "success")
+    )
+
+
+def test_last_review_read_is_followed_by_the_app_status_write(monkeypatch):
+    monkeypatch.setenv("PR_POLICY_STATUS_TOKEN", "test-publisher-token")
+    monkeypatch.setenv("GITHUB_RUN_ID", "333")
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+    calls = []
+
+    def reviews(repo, number):
+        calls.append("read reviews")
+        return [REVIEW]
+
+    def post(path, *, data, token):
+        assert token == "test-publisher-token"
+        calls.append(f"write {data['context']} {data['state']}")
+        return dict(data, creator={"login": "el-xurrer-pr-policy[bot]"})
+
+    with (
+        patch.object(policy, "open_prs", return_value=[PR]),
+        patch.object(policy, "checks_for", return_value=[RUN]),
+        patch.object(policy, "reviews_for", side_effect=reviews),
+        patch.object(policy, "api", side_effect=post),
+        patch.object(policy, "pages", return_value=[]),
+    ):
+        policy.reconcile(REPO, {})
+    assert calls[-2:] == ["read reviews", "write CodeRabbit approval success"]
