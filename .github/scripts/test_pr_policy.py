@@ -180,3 +180,7 @@ def test_an_unrelated_commenter_cannot_suppress_a_review_request():
 
 def test_summary_can_contain_an_additional_colon():
     assert policy.valid_title("EGG-134 test: Check the target: main")
+
+
+def test_summary_can_describe_multiple_platforms():
+    assert policy.valid_title("EGG-134 test: Check Python and Actions workflows")
