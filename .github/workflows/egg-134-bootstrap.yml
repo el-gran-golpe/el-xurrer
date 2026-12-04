@@ -1,0 +1,43 @@
+name: EGG-134 setup verification
+on:
+  push:
+    branches: [ci/egg-134-bootstrap]
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8dd723fc052fb18d7b8ea002487077f0fc1a721f
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - run: python3 -I .github/scripts/pr_policy.py check
+        env:
+          GH_TOKEN: ${{ github.token }}
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8dd723fc052fb18d7b8ea002487077f0fc1a721f
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Request the setup review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CODERABBIT_COMMENT_TOKEN: ${{ secrets.CODERABBIT_COMMENT_TOKEN }}
+        run: |
+          gh api repos/el-gran-golpe/el-xurrer/pulls/27 --jq '{pull_request:{number, head:{sha:.head.sha}, updated_at:.updated_at}}' > "$RUNNER_TEMP/setup-pr.json"
+          GITHUB_EVENT_PATH="$RUNNER_TEMP/setup-pr.json" python3 -I .github/scripts/pr_policy.py request
