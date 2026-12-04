@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 02bf239f0712ab663641ec972f09732237935104
+          ref: 4c41c1e4d035eaac12fe2b377f3a694a0fe99689
           sparse-checkout: .github/scripts
           persist-credentials: false
       - run: python3 -I .github/scripts/pr_policy.py check
@@ -31,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 02bf239f0712ab663641ec972f09732237935104
+          ref: 4c41c1e4d035eaac12fe2b377f3a694a0fe99689
           sparse-checkout: .github/scripts
           persist-credentials: false
       - name: Request the setup review
