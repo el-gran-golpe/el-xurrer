@@ -124,11 +124,12 @@ def approval_problem(pr, reviews, check):
     return None
 
 
-def request_body(head):
-    return f"{REQUEST}\n\n<!-- coderabbit-review:{head} -->"
+def request_body(head, retry_id=None):
+    body = f"{REQUEST}\n\n<!-- coderabbit-review:{head} -->"
+    return f"{body}\n<!-- retry:{retry_id} -->" if retry_id else body
 
 
-def already_requested(comments, head, since, *, user_fallback=False):
+def already_requested(comments, head, since, *, user_fallback=False, retry_id=None):
     for comment in comments:
         actions_bot = (comment.get("user") or {}).get("id") == 41898282
         if actions_bot and user_fallback:
@@ -140,7 +141,11 @@ def already_requested(comments, head, since, *, user_fallback=False):
         }:
             continue
         body = comment["body"].strip()
-        if body == request_body(head):
+        if retry_id:
+            if body == request_body(head, retry_id):
+                return True
+            continue
+        if body.startswith(request_body(head)):
             return True
         if (
             body.lower() in {REQUEST, "@coderabbitai full review"}
@@ -164,27 +169,32 @@ def request_review(repo, event):
         or (original and head != original["head"]["sha"])
     ):
         return
-    if api(f"repos/{repo}")["stargazers_count"] >= 10:
+    if original and api(f"repos/{repo}")["stargazers_count"] >= 10:
         return  # CodeRabbit's native auto-review is enabled in .coderabbit.yaml.
     check = pr_check(repo, pr, checks_for(repo, head))
-    if completed(check) or (check and check["status"] != "completed"):
+    if check and check["status"] != "completed":
         return
-    if any(
-        bot_review(r) and r["commit_id"] == head
-        for r in reviews_for(repo, pr["number"])
+    reviews = reviews_for(repo, pr["number"])
+    if original and (
+        completed(check)
+        or any(bot_review(r) and r["commit_id"] == head for r in reviews)
     ):
+        return
+    if not original and approval_problem(pr, reviews, check) is None:
         return
     path = f"repos/{repo}/issues/{pr['number']}/comments"
     token = os.getenv("CODERABBIT_COMMENT_TOKEN")
+    retry_id = None if original else os.environ["GITHUB_RUN_ID"]
     if not already_requested(
         pages(f"{path}?per_page=100"),
         head,
         (original or pr)["updated_at"],
         user_fallback=bool(token),
+        retry_id=retry_id,
     ):
         api(
             path,
-            data={"body": request_body(head)},
+            data={"body": request_body(head, retry_id)},
             token=token,
         )
         print(f"Requested CodeRabbit review for #{pr['number']} at {head[:12]}")
@@ -219,6 +229,23 @@ def publish(repo, head, context, state, description):
     print(f"{head[:12]} {context} {state} ({description})")
 
 
+def open_prs(repo):
+    return pages(f"repos/{repo}/pulls?state=open&base=main&per_page=100")
+
+
+def head_problem(repo, head, prs):
+    if not prs:
+        return "No open pull request targets main with this head"
+    checks = checks_for(repo, head)
+    for pr in prs:
+        problem = approval_problem(
+            pr, reviews_for(repo, pr["number"]), pr_check(repo, pr, checks)
+        )
+        if problem:
+            return f"PR #{pr['number']}: {problem}"
+    return None
+
+
 def check_head(repo, head, prs, *, invalidate=False):
     if invalidate:
         publish(
@@ -230,28 +257,19 @@ def check_head(repo, head, prs, *, invalidate=False):
         )
     # Commit statuses are shared by every PR with this SHA, even across forks.
     try:
-        checks = checks_for(repo, head)
-        for pr in prs:
-            reason = approval_problem(
-                pr, reviews_for(repo, pr["number"]), pr_check(repo, pr, checks)
-            )
-            if reason:
-                publish(
-                    repo,
-                    head,
-                    "CodeRabbit approval",
-                    "failure",
-                    f"PR #{pr['number']}: {reason}",
-                )
-                break
-        else:
-            publish(
-                repo,
-                head,
-                "CodeRabbit approval",
-                "success",
-                "CodeRabbit reviewed and approved this commit",
-            )
+        problem = head_problem(repo, head, prs)
+        if not problem:
+            # Catch a dismissal, rerun, or another PR attaching to the SHA while
+            # the first pass was reading decisions. Only fresh evidence can pass.
+            prs = [pr for pr in open_prs(repo) if pr["head"]["sha"] == head]
+            problem = head_problem(repo, head, prs)
+        publish(
+            repo,
+            head,
+            "CodeRabbit approval",
+            "failure" if problem else "success",
+            problem or "CodeRabbit reviewed and approved this commit",
+        )
     except (subprocess.CalledProcessError, KeyError, TypeError, ValueError):
         publish(
             repo,
@@ -276,14 +294,17 @@ def check_head(repo, head, prs, *, invalidate=False):
 
 def reconcile(repo, event):
     by_head = defaultdict(list)
-    for pr in pages(f"repos/{repo}/pulls?state=open&base=main&per_page=100"):
+    for pr in open_prs(repo):
         by_head[pr["head"]["sha"]].append(pr)
     failures = []
     for head, prs in by_head.items():
         try:
-            # Fork review signals can lack a head association. Re-read all open PRs.
+            # A fork signal can lack PR associations. Re-read every head, but
+            # only mark an affected head pending before its checks are read.
+            run = event.get("workflow_run") or {}
             invalidate = (
-                "workflow_run" in event
+                run.get("head_sha") == head
+                or any(p["head"]["sha"] == head for p in run.get("pull_requests") or [])
                 or event.get("check_run", {}).get("head_sha") == head
                 or event.get("pull_request", {}).get("head", {}).get("sha") == head
             )

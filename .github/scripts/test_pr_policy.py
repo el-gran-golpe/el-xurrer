@@ -267,9 +267,78 @@ def test_a_revocation_event_invalidates_green_before_reading_the_app():
     with (
         patch.object(policy, "reviews_for", return_value=[REVIEW]),
         patch.object(policy, "checks_for", side_effect=checks),
+        patch.object(policy, "open_prs", return_value=[PR]),
         patch.object(policy, "publish", side_effect=record),
     ):
         policy.check_head(REPO, HEAD, [PR], invalidate=True)
     assert activity.index(("CodeRabbit approval", "pending")) < activity.index(
         ("read", "checks")
     )
+
+
+def test_dismissal_between_the_first_read_and_publication_blocks_success():
+    with (
+        patch.object(
+            policy,
+            "reviews_for",
+            side_effect=[[REVIEW], [dict(REVIEW, state="DISMISSED")]],
+        ),
+        patch.object(policy, "checks_for", return_value=[RUN]),
+        patch.object(policy, "open_prs", return_value=[PR], create=True),
+        patch.object(policy, "publish") as publish,
+    ):
+        policy.check_head(REPO, HEAD, [PR])
+    assert [
+        c.args[3] for c in publish.call_args_list if c.args[2] == "CodeRabbit approval"
+    ] == ["failure"]
+
+
+def test_new_pr_sharing_an_approved_sha_is_checked_before_success():
+    other = dict(PR, number=28)
+    with (
+        patch.object(policy, "reviews_for", return_value=[REVIEW]),
+        patch.object(policy, "checks_for", return_value=[RUN]),
+        patch.object(policy, "open_prs", return_value=[PR, other], create=True),
+        patch.object(policy, "publish") as publish,
+    ):
+        policy.check_head(REPO, HEAD, [PR])
+    assert [
+        c.args[3] for c in publish.call_args_list if c.args[2] == "CodeRabbit approval"
+    ] == ["failure"]
+
+
+def test_manual_retry_of_a_skipped_request_is_idempotent_per_dispatch(monkeypatch):
+    monkeypatch.setenv("GITHUB_RUN_ID", "246")
+    monkeypatch.setenv("CODERABBIT_COMMENT_TOKEN", "test-token")
+    pr = dict(PR, base={"ref": "main"}, state="open", updated_at="2026-01-02T10:00:00Z")
+    comments = [
+        {
+            "body": policy.request_body(HEAD),
+            "author_association": "MEMBER",
+            "created_at": pr["updated_at"],
+        }
+    ]
+
+    def github(path, *args, data=None, token=None):
+        if path.endswith("/pulls/27"):
+            return pr
+        if data and path.endswith("/comments"):
+            comments.append(dict(comments[0], body=data["body"]))
+            return {}
+        assert path == f"repos/{REPO}"
+        return {"stargazers_count": 6}
+
+    with (
+        patch.object(policy, "api", side_effect=github),
+        patch.object(policy, "pages", return_value=comments),
+        patch.object(
+            policy, "reviews_for", return_value=[dict(REVIEW, state="COMMENTED")]
+        ),
+        patch.object(
+            policy, "checks_for", return_value=[dict(RUN, conclusion="neutral")]
+        ),
+    ):
+        for _ in range(2):
+            policy.request_review(REPO, {"inputs": {"pr_number": "27"}})
+    assert len(comments) == 2
+    assert comments[-1]["body"].startswith("@coderabbitai review\n")
