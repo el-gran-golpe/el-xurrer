@@ -4,24 +4,52 @@ on:
     branches: [ci/egg-134-bootstrap]
 permissions: {}
 jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      active: ${{ steps.base.outputs.active }}
+    steps:
+      - id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(gh api repos/el-gran-golpe/el-xurrer/branches/main --jq .commit.sha)
+          if [[ "$sha" == "d2dfa25519db74e8acbb5bc364765dff09b0bc2b" ]]; then
+            echo "active=true" >> "$GITHUB_OUTPUT"
+          fi
   verify:
+    needs: bootstrap
+    if: needs.bootstrap.outputs.active == 'true'
+    environment: pr-policy
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
       checks: read
       pull-requests: read
-      statuses: write
+      statuses: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 4c41c1e4d035eaac12fe2b377f3a694a0fe99689
+          ref: 5b25ca0ff8f835bf4935f5a7201960b9500d2b05
           sparse-checkout: .github/scripts
           persist-credentials: false
+      - name: Mint a repository-scoped status token
+        id: publisher
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        with:
+          client-id: ${{ vars.PR_POLICY_CLIENT_ID }}
+          private-key: ${{ secrets.PR_POLICY_PRIVATE_KEY }}
+          permission-statuses: write
       - run: python3 -I .github/scripts/pr_policy.py check
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_POLICY_STATUS_TOKEN: ${{ steps.publisher.outputs.token }}
   request:
+    needs: bootstrap
+    if: needs.bootstrap.outputs.active == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -31,7 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 4c41c1e4d035eaac12fe2b377f3a694a0fe99689
+          ref: 5b25ca0ff8f835bf4935f5a7201960b9500d2b05
           sparse-checkout: .github/scripts
           persist-credentials: false
       - name: Request the setup review
