@@ -11,8 +11,13 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: "23 * * * *"
+    - cron: "3,18,33,48 * * * *"
   workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Optionally retry the review request for this PR
+        required: false
+        type: string
 
 permissions: {}
 
@@ -46,13 +51,15 @@ jobs:
   request:
     name: Request CodeRabbit review
     if: >-
-      github.event_name == 'pull_request_target' &&
-      contains(fromJSON('["opened","reopened","synchronize","ready_for_review"]'), github.event.action) &&
-      !github.event.pull_request.draft
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.pr_number != '') ||
+       (github.event_name == 'pull_request_target' && !github.event.pull_request.draft &&
+        (contains(fromJSON('["opened","reopened","synchronize","ready_for_review"]'), github.event.action) ||
+         github.event.changes.base.ref.from != null)))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
-      group: request-coderabbit-${{ github.event.pull_request.number }}
+      group: request-coderabbit-${{ github.event.pull_request.number || inputs.pr_number }}
       cancel-in-progress: false
     permissions:
       contents: read

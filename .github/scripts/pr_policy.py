@@ -53,19 +53,20 @@ def checks_for(repo, head):
 
 
 def belongs_to_pr(repo, number, check):
-    linked = check.get("pull_requests") or []
-    if linked:
-        return any(
-            pr["number"] == number
-            and pr["url"] == f"https://api.github.com/repos/{repo}/pulls/{number}"
-            for pr in linked
+    # GitHub associates checks by SHA. CodeRabbit's URL identifies the actual PR,
+    # including when GitHub lists multiple PRs or omits fork associations.
+    if check.get("details_url"):
+        url = urlsplit(check["details_url"])
+        return (
+            url.scheme == "https"
+            and url.netloc == "app.coderabbit.ai"
+            and url.path == f"/change-stack/{repo}/pull/{number}"
         )
-    # GitHub can omit pull_requests for forks. CodeRabbit sets this URL itself.
-    url = urlsplit(check.get("details_url") or "")
+    linked = check.get("pull_requests") or []
     return (
-        url.scheme == "https"
-        and url.netloc == "app.coderabbit.ai"
-        and url.path == f"/change-stack/{repo}/pull/{number}"
+        len(linked) == 1
+        and linked[0]["number"] == number
+        and linked[0]["url"] == f"https://api.github.com/repos/{repo}/pulls/{number}"
     )
 
 
@@ -74,7 +75,7 @@ def pr_check(repo, pr, checks):
         run
         for run in checks
         if run["name"] == "CodeRabbit"
-        and run["app"]["id"] == APP_ID
+        and (run.get("app") or {}).get("id") == APP_ID
         and run["head_sha"] == pr["head"]["sha"]
         and belongs_to_pr(repo, pr["number"], run)
     )
@@ -127,12 +128,16 @@ def request_body(head):
     return f"{REQUEST}\n\n<!-- coderabbit-review:{head} -->"
 
 
-def already_requested(comments, head, since):
+def already_requested(comments, head, since, *, user_fallback=False):
     for comment in comments:
-        if (
-            comment["author_association"] not in {"OWNER", "MEMBER", "COLLABORATOR"}
-            and (comment.get("user") or {}).get("id") != 41898282  # github-actions[bot]
-        ):
+        actions_bot = (comment.get("user") or {}).get("id") == 41898282
+        if actions_bot and user_fallback:
+            continue
+        if not actions_bot and comment["author_association"] not in {
+            "OWNER",
+            "MEMBER",
+            "COLLABORATOR",
+        }:
             continue
         body = comment["body"].strip()
         if body == request_body(head):
@@ -146,14 +151,17 @@ def already_requested(comments, head, since):
 
 
 def request_review(repo, event):
-    original = event["pull_request"]
-    pr = api(f"repos/{repo}/pulls/{original['number']}")
+    original = event.get("pull_request")
+    number = str(original["number"] if original else event["inputs"]["pr_number"])
+    if not re.fullmatch(r"[1-9][0-9]*", number):
+        raise ValueError("Expected a positive pull request number")
+    pr = api(f"repos/{repo}/pulls/{number}")
     head = pr["head"]["sha"]
     if (
         pr["state"] != "open"
         or pr["draft"]
         or pr["base"]["ref"] != "main"
-        or head != original["head"]["sha"]
+        or (original and head != original["head"]["sha"])
     ):
         return
     if api(f"repos/{repo}")["stargazers_count"] >= 10:
@@ -167,24 +175,35 @@ def request_review(repo, event):
     ):
         return
     path = f"repos/{repo}/issues/{pr['number']}/comments"
+    token = os.getenv("CODERABBIT_COMMENT_TOKEN")
     if not already_requested(
-        pages(f"{path}?per_page=100"), head, original["updated_at"]
+        pages(f"{path}?per_page=100"),
+        head,
+        (original or pr)["updated_at"],
+        user_fallback=bool(token),
     ):
         api(
             path,
             data={"body": request_body(head)},
-            token=os.getenv("CODERABBIT_COMMENT_TOKEN"),
+            token=token,
         )
         print(f"Requested CodeRabbit review for #{pr['number']} at {head[:12]}")
 
 
 def publish(repo, head, context, state, description):
-    # Reconciliation (including missed-event recovery) only writes transitions.
-    statuses = pages(f"repos/{repo}/commits/{head}/statuses?per_page=100")
+    try:
+        statuses = pages(f"repos/{repo}/commits/{head}/statuses?per_page=100")
+    except subprocess.CalledProcessError:
+        if state == "success":
+            raise
+        # Still attempt to revoke a previous success if the history read failed.
+        statuses = []
     current = next((s for s in statuses if s["context"] == context), None)
+    if state == "pending" and current and current["state"] != "success":
+        return
     if (
         current
-        and current["creator"]["login"] == "github-actions[bot]"
+        and (current.get("creator") or {}).get("login") == "github-actions[bot]"
         and (current["state"], current["description"]) == (state, description)
     ):
         return
@@ -200,18 +219,16 @@ def publish(repo, head, context, state, description):
     print(f"{head[:12]} {context} {state} ({description})")
 
 
-def check_head(repo, head, prs):
+def check_head(repo, head, prs, *, invalidate=False):
+    if invalidate:
+        publish(
+            repo,
+            head,
+            "CodeRabbit approval",
+            "pending",
+            "Rechecking current CodeRabbit approval",
+        )
     # Commit statuses are shared by every PR with this SHA, even across forks.
-    invalid = next((pr for pr in prs if not valid_title(pr["title"])), None)
-    publish(
-        repo,
-        head,
-        "PR title",
-        "failure" if invalid else "success",
-        f"PR #{invalid['number']} needs EGG-<id> <type>: <summary>"
-        if invalid
-        else "Pull request title follows the convention",
-    )
     try:
         checks = checks_for(repo, head)
         for pr in prs:
@@ -226,8 +243,16 @@ def check_head(repo, head, prs):
                     "failure",
                     f"PR #{pr['number']}: {reason}",
                 )
-                return
-    except (subprocess.CalledProcessError, KeyError, ValueError):
+                break
+        else:
+            publish(
+                repo,
+                head,
+                "CodeRabbit approval",
+                "success",
+                "CodeRabbit reviewed and approved this commit",
+            )
+    except (subprocess.CalledProcessError, KeyError, TypeError, ValueError):
         publish(
             repo,
             head,
@@ -236,28 +261,40 @@ def check_head(repo, head, prs):
             "Could not verify GitHub review metadata",
         )
         raise
-    publish(
-        repo,
-        head,
-        "CodeRabbit approval",
-        "success",
-        "CodeRabbit reviewed and approved this commit",
-    )
+    finally:
+        invalid = next((pr for pr in prs if not valid_title(pr["title"])), None)
+        publish(
+            repo,
+            head,
+            "PR title",
+            "failure" if invalid else "success",
+            f"PR #{invalid['number']} needs EGG-<id> <type>: <summary>"
+            if invalid
+            else "Pull request title follows the convention",
+        )
 
 
-def reconcile(repo):
+def reconcile(repo, event):
     by_head = defaultdict(list)
     for pr in pages(f"repos/{repo}/pulls?state=open&base=main&per_page=100"):
         by_head[pr["head"]["sha"]].append(pr)
     failures = []
     for head, prs in by_head.items():
         try:
-            check_head(repo, head, prs)
-        except subprocess.CalledProcessError as error:
-            print(
-                f"GitHub API request failed for {head}: {error.stderr.strip()}",
-                file=sys.stderr,
+            # Fork review signals can lack a head association. Re-read all open PRs.
+            invalidate = (
+                "workflow_run" in event
+                or event.get("check_run", {}).get("head_sha") == head
+                or event.get("pull_request", {}).get("head", {}).get("sha") == head
             )
+            check_head(repo, head, prs, invalidate=invalidate)
+        except (
+            subprocess.CalledProcessError,
+            KeyError,
+            TypeError,
+            ValueError,
+        ) as error:
+            print(f"PR policy failed for {head}: {error}", file=sys.stderr)
             failures.append(head)
     if failures:
         raise SystemExit(1)
@@ -265,11 +302,10 @@ def reconcile(repo):
 
 if __name__ == "__main__":
     repo = os.environ["GITHUB_REPOSITORY"]
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     if sys.argv[1:] == ["request"]:
-        request_review(
-            repo, json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-        )
+        request_review(repo, event)
     elif sys.argv[1:] == ["check"]:
-        reconcile(repo)
+        reconcile(repo, event)
     else:
         raise SystemExit("Expected request or check")

@@ -176,3 +176,100 @@ def test_an_unrelated_commenter_cannot_suppress_a_review_request():
         "user": {"id": 100},
     }
     assert not policy.already_requested([comment], HEAD, "2026-01-02T10:00:00Z")
+
+
+def test_shared_sha_keeps_each_official_check_on_its_own_pr():
+    other = dict(PR, number=28)
+    linked = [
+        {"number": number, "url": f"https://api.github.com/repos/{REPO}/pulls/{number}"}
+        for number in [27, 28]
+    ]
+    run = dict(
+        RUN,
+        pull_requests=linked,
+        details_url=f"https://app.coderabbit.ai/change-stack/{REPO}/pull/27",
+    )
+    assert policy.pr_check(REPO, PR, [run]) == run
+    assert policy.pr_check(REPO, other, [run]) is None
+    assert policy.pr_check(REPO, other, [dict(run, details_url=None)]) is None
+
+
+def test_comment_token_can_retry_an_ignored_actions_request():
+    comment = {
+        "body": policy.request_body(HEAD),
+        "author_association": "NONE",
+        "user": {"id": 41898282},
+        "created_at": "2026-01-02T10:00:00Z",
+    }
+    assert policy.already_requested([comment], HEAD, comment["created_at"])
+    assert not policy.already_requested(
+        [comment], HEAD, comment["created_at"], user_fallback=True
+    )
+    human = dict(comment, author_association="MEMBER", user={"id": 7})
+    assert policy.already_requested(
+        [comment, human], HEAD, comment["created_at"], user_fallback=True
+    )
+
+
+def test_check_with_unavailable_app_cannot_hide_a_later_official_check():
+    assert policy.pr_check(REPO, PR, [dict(RUN, app=None), RUN]) == RUN
+
+
+def test_status_with_unknown_creator_is_replaced(monkeypatch):
+    unowned = {
+        "context": "PR title",
+        "state": "success",
+        "description": "valid",
+        "creator": None,
+    }
+    monkeypatch.setenv("GITHUB_RUN_ID", "12")
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+    with (
+        patch.object(policy, "pages", return_value=[unowned]),
+        patch.object(policy, "api") as api,
+    ):
+        policy.publish(REPO, HEAD, "PR title", "success", "valid")
+    assert api.call_args.kwargs["data"]["context"] == "PR title"
+
+
+def test_title_api_failure_does_not_prevent_approval_revocation():
+    from subprocess import CalledProcessError
+
+    writes = []
+
+    def record(repo, head, context, state, description, **kwargs):
+        if context == "PR title":
+            raise CalledProcessError(1, ["gh"])
+        writes.append((context, state))
+
+    with (
+        patch.object(
+            policy, "reviews_for", return_value=[dict(REVIEW, state="DISMISSED")]
+        ),
+        patch.object(policy, "checks_for", return_value=[RUN]),
+        patch.object(policy, "publish", side_effect=record),
+        pytest.raises(CalledProcessError),
+    ):
+        policy.check_head(REPO, HEAD, [PR])
+    assert ("CodeRabbit approval", "failure") in writes
+
+
+def test_a_revocation_event_invalidates_green_before_reading_the_app():
+    activity = []
+
+    def record(repo, head, context, state, description, **kwargs):
+        activity.append((context, state))
+
+    def checks(repo, sha):
+        activity.append(("read", "checks"))
+        return [RUN]
+
+    with (
+        patch.object(policy, "reviews_for", return_value=[REVIEW]),
+        patch.object(policy, "checks_for", side_effect=checks),
+        patch.object(policy, "publish", side_effect=record),
+    ):
+        policy.check_head(REPO, HEAD, [PR], invalidate=True)
+    assert activity.index(("CodeRabbit approval", "pending")) < activity.index(
+        ("read", "checks")
+    )
