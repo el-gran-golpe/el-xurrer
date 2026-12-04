@@ -176,3 +176,7 @@ def test_an_unrelated_commenter_cannot_suppress_a_review_request():
         "user": {"id": 100},
     }
     assert not policy.already_requested([comment], HEAD, "2026-01-02T10:00:00Z")
+
+
+def test_summary_can_contain_an_additional_colon():
+    assert policy.valid_title("EGG-134 test: Check the target: main")
