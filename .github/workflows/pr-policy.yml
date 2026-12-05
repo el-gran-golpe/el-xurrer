@@ -32,7 +32,7 @@ jobs:
     timeout-minutes: 10
     concurrency:
       group: verify-main-prs
-      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       checks: read

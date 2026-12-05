@@ -18,6 +18,7 @@ BOT_ID = 136622811
 REQUEST = "@coderabbitai review"
 FULL_REQUEST = "@coderabbitai full review"
 PUBLISHER = "el-xurrer-pr-policy[bot]"
+NO_OPEN_PR = "No open pull request targets main with this head"
 
 
 def api(path, *args, data=None, token=None):
@@ -234,7 +235,7 @@ def open_prs(repo):
 
 def head_problem(repo, head, prs):
     if not prs:
-        return "No open pull request targets main with this head"
+        return NO_OPEN_PR
     checks = checks_for(repo, head)
     for pr in prs:
         problem = approval_problem(
@@ -246,8 +247,9 @@ def head_problem(repo, head, prs):
 
 
 def publish_title(write, prs):
-    invalid = next((pr for pr in prs if not valid_title(pr["title"])), None)
-    if invalid:
+    if not prs:
+        write("PR title", "failure", NO_OPEN_PR)
+    elif invalid := next((pr for pr in prs if not valid_title(pr["title"])), None):
         write(
             "PR title",
             "failure",
@@ -288,6 +290,12 @@ def check_head(repo, head, prs, *, history=None, invalidate=False):
 
 def reconcile(repo, event):
     by_head = defaultdict(list)
+    # A closed PR or a push can leave a previously approved SHA with no open PR.
+    # Include the event's heads even when the live listing no longer contains them.
+    if pr := event.get("pull_request"):
+        for head in (pr["head"]["sha"], event.get("before")):
+            if head:
+                by_head[head] = []
     for pr in open_prs(repo):
         by_head[pr["head"]["sha"]].append(pr)
     failures = []

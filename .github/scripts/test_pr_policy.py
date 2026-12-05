@@ -413,3 +413,46 @@ def test_last_review_read_is_followed_by_the_app_status_write(monkeypatch):
     ):
         policy.reconcile(REPO, {})
     assert calls[-2:] == ["read reviews", "write CodeRabbit approval success"]
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"action": "closed", "pull_request": PR},
+        {
+            "action": "synchronize",
+            "before": HEAD,
+            "pull_request": dict(PR, head={"sha": "b" * 40}),
+        },
+    ],
+)
+def test_last_pr_leaving_a_commit_retires_both_statuses(event):
+    prs = [event["pull_request"]] if event["action"] == "synchronize" else []
+    with (
+        patch.object(policy, "open_prs", return_value=prs),
+        patch.object(policy, "status_history", return_value={}),
+        patch.object(policy, "checks_for", return_value=[]),
+        patch.object(policy, "reviews_for", return_value=[]),
+        patch.object(policy, "publish") as publish,
+    ):
+        policy.reconcile(REPO, event)
+    states = {
+        call.args[2]: call.args[3]
+        for call in publish.call_args_list
+        if call.args[1] == HEAD
+    }
+    assert states == {"PR title": "failure", "CodeRabbit approval": "failure"}
+
+
+def test_closing_one_pr_preserves_another_prs_verified_approval_on_the_commit():
+    closed = dict(PR, number=28, title="Invalid title")
+    with (
+        patch.object(policy, "open_prs", return_value=[PR]),
+        patch.object(policy, "status_history", return_value={}),
+        patch.object(policy, "checks_for", return_value=[RUN]),
+        patch.object(policy, "reviews_for", return_value=[REVIEW]),
+        patch.object(policy, "publish") as publish,
+    ):
+        policy.reconcile(REPO, {"action": "closed", "pull_request": closed})
+    states = {call.args[2]: call.args[3] for call in publish.call_args_list}
+    assert states == {"PR title": "success", "CodeRabbit approval": "success"}
