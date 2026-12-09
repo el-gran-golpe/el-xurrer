@@ -1,0 +1,87 @@
+name: PR policy
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, edited, synchronize, ready_for_review, converted_to_draft, closed]
+  workflow_run:
+    workflows: [PR review event]
+    types: [completed]
+  check_run:
+    types: [created, completed, rerequested]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "3,18,33,48 * * * *"
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Optionally retry the review request for this PR
+        required: false
+        type: string
+
+permissions: {}
+
+jobs:
+  verify:
+    name: Reconcile PR statuses
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'check_run' || github.event.check_run.app.id == 347564)
+    runs-on: ubuntu-latest
+    environment: pr-policy
+    timeout-minutes: 10
+    concurrency:
+      group: verify-main-prs
+      queue: max
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Mint a repository-scoped status token
+        id: publisher
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.PR_POLICY_CLIENT_ID }}
+          private-key: ${{ secrets.PR_POLICY_PRIVATE_KEY }}
+          permission-statuses: write
+      - name: Check open PRs against live reviews and check runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_POLICY_STATUS_TOKEN: ${{ steps.publisher.outputs.token }}
+        run: python3 -I .github/scripts/pr_policy.py check
+
+  request:
+    name: Request CodeRabbit review
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.pr_number != '') ||
+       (github.event_name == 'pull_request_target' && !github.event.pull_request.draft &&
+        (contains(fromJSON('["opened","reopened","synchronize","ready_for_review"]'), github.event.action) ||
+         github.event.changes.base.ref.from != null)))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: request-coderabbit-${{ github.event.pull_request.number || inputs.pr_number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Request review once for the current head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CODERABBIT_COMMENT_TOKEN: ${{ secrets.CODERABBIT_COMMENT_TOKEN }}
+        run: python3 -I .github/scripts/pr_policy.py request

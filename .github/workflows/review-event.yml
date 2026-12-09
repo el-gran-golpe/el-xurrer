@@ -1,0 +1,13 @@
+name: PR review event
+on:
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+# Review events run in the PR context, including on forks. The default-branch
+# workflow uses the completion only as a wake-up and reads GitHub's live data.
+permissions: {}
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - run: "true"
