@@ -2,6 +2,7 @@ name: CodeQL analysis
 on:
   pull_request:
     branches: [main]
+    types: [opened, reopened, synchronize, edited]
   push:
     branches: [main]
 
@@ -11,6 +12,8 @@ permissions:
 
 jobs:
   analyze:
+    # Filter metadata-only edits before GitHub expands the required matrix jobs.
+    if: github.event.action != 'edited' || github.event.changes.base != null
     name: CodeQL (${{ matrix.language }})
     runs-on: ubuntu-latest
     timeout-minutes: 30

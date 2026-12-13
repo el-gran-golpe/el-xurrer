@@ -96,24 +96,67 @@ def test_default_mode_reports_missing_ruleset_without_writing(configs, api):
     api.assert_called_once()
 
 
-def test_apply_updates_and_creates_then_reads_back_both(configs, api):
+def mock_locked_main(api, configs, *, ignore_merger_update=False):
     checks = configs["Main pull request checks"]
-    mergers = configs["Main manual mergers"]
-    api.side_effect = [
-        [[summary(checks, 11)]],
-        {**checks, "rules": [*checks["rules"], {"type": "update"}]},
-        {},  # PUT
-        {},  # POST
-        [[summary(checks, 11), summary(mergers, 12)]],
-        checks,
-        mergers,
-    ]
+    live = {11: {**checks, "rules": [*checks["rules"], {"type": "update"}]}}
+    if ignore_merger_update:
+        live[12] = {**configs["Main manual mergers"], "enforcement": "disabled"}
+
+    def request(path, *args, body=None):
+        endpoint = path.split("?")[0]
+        if endpoint == sync.ENDPOINT and body is None:
+            return [[summary(config, number) for number, config in live.items()]]
+        number = 12 if endpoint == sync.ENDPOINT else int(endpoint.rsplit("/", 1)[1])
+        if body is None:
+            return live[number]
+        if number != 12 or not ignore_merger_update:
+            live[number] = body
+        return {**body, "id": number}
+
+    api.side_effect = request
+    return live
+
+
+def test_apply_verifies_mergers_before_unlocking_checks(configs, api):
+    live = mock_locked_main(api, configs)
     sync.sync(configs, apply=True)
-    assert api.call_args_list[2:4] == [
-        call(f"{sync.ENDPOINT}/11", "--method", "PUT", "--input", "-", body=checks),
-        call(sync.ENDPOINT, "--method", "POST", "--input", "-", body=mergers),
+    assert [c for c in api.call_args_list if "body" in c.kwargs] == [
+        call(
+            sync.ENDPOINT,
+            "--method",
+            "POST",
+            "--input",
+            "-",
+            body=configs["Main manual mergers"],
+        ),
+        call(
+            f"{sync.ENDPOINT}/11",
+            "--method",
+            "PUT",
+            "--input",
+            "-",
+            body=configs["Main pull request checks"],
+        ),
     ]
-    assert api.call_count == 7
+    assert live == {
+        11: configs["Main pull request checks"],
+        12: configs["Main manual mergers"],
+    }
+
+
+def test_failed_merger_verification_keeps_checks_locked(configs, api):
+    live = mock_locked_main(api, configs, ignore_merger_update=True)
+    with pytest.raises(SystemExit, match="still differ"):
+        sync.sync(configs, apply=True)
+    assert {"type": "update"} in live[11]["rules"]
+
+
+def test_missing_merger_definition_cannot_unlock_checks(configs, api):
+    live = mock_locked_main(api, configs)
+    del configs["Main manual mergers"]
+    with pytest.raises(ValueError, match="Main manual mergers"):
+        sync.sync(configs, apply=True)
+    assert {"type": "update"} in live[11]["rules"]
 
 
 def test_apply_fails_if_github_does_not_reflect_the_change(configs, api):

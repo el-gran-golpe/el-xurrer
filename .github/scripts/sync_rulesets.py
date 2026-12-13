@@ -9,6 +9,8 @@ from pathlib import Path
 REPO = "el-gran-golpe/el-xurrer"
 ENDPOINT = f"repos/{REPO}/rulesets"
 RULESETS = Path(__file__).resolve().parents[1] / "rulesets"
+MERGERS = "Main manual mergers"
+CHECKS = "Main pull request checks"
 FIELDS = {"name", "target", "enforcement", "bypass_actors", "conditions", "rules"}
 
 
@@ -110,16 +112,24 @@ def differences(desired, *, require_bypasses=False):
 
 
 def sync(desired, *, apply=False):
+    if apply and CHECKS in desired and MERGERS not in desired:
+        raise ValueError(f"{CHECKS} requires the {MERGERS} definition")
     changes = differences(desired, require_bypasses=apply)
     if not changes:
         return
     if not apply:
         raise SystemExit("GitHub rulesets differ from .github/rulesets/")
-    for path, config in changes:
+
+    # Verify the team restriction before lifting the temporary lock on main.
+    changes.sort(key=lambda change: change[1]["name"] != MERGERS)
+    for index, (path, config) in enumerate(changes, start=1):
         method = "PUT" if path else "POST"
         api(path or ENDPOINT, "--method", method, "--input", "-", body=config)
-    if differences(desired, require_bypasses=True):
-        raise SystemExit("GitHub rulesets still differ after applying the definitions")
+        verify = desired if index == len(changes) else {config["name"]: config}
+        if differences(verify, require_bypasses=True):
+            raise SystemExit(
+                f"GitHub rulesets still differ after applying {config['name']}"
+            )
 
 
 if __name__ == "__main__":
