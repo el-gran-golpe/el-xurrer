@@ -13,13 +13,11 @@ reviews:
 
   # The CodeRabbit check on GitHub shows review progress and results.
   review_progress: true
-  # The GitHub check fails if an error stops the review.
+  # Surface review errors in the optional check.
   fail_commit_status: true
 
   auto_approvals:
-    # CodeRabbit can auto-approve qualifying PRs and request changes for blocking findings.
-    enabled: true
-    # CodeRabbit withholds auto-approval if it skips the entire review.
-    approve_on_skipped_review: false
+    # Maintainers decide whether to approve or request changes.
+    enabled: false
     # CodeRabbit rejects standalone approve or resolve commands from the PR author.
     allow_author_approval: false
