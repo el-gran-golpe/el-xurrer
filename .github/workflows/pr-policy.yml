@@ -11,7 +11,7 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: "3,18,33,48 * * * *"
+    - cron: "3 * * * *"
   workflow_dispatch:
     inputs:
       pr_number:
