@@ -382,3 +382,38 @@ def test_status_shows_the_last_tick_and_the_last_run_that_did_something(capsys):
     out = capsys.readouterr().out
     assert f"Last run or jobs serve tick: {started} (success)" in out
     assert f"Run {busy}:" in out
+
+
+class _RecordingDrive:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def before_tick(self) -> None:
+        self.calls.append("before")
+
+    def after_tick(self) -> None:
+        self.calls.append("after")
+
+
+@pytest.mark.asyncio
+async def test_a_tick_pulls_before_and_pushes_after_its_pass(monkeypatch, report_dir):
+    _wire_execute(monkeypatch, [JobEventKind.PLAN_DONE])
+    drive = _RecordingDrive()
+
+    await jobs_cli.serve_tick([_profile()], drive)
+
+    assert drive.calls == ["before", "after"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_pass_still_pushes_what_it_wrote(monkeypatch, report_dir):
+    async def broken_execute(profiles, **kwargs):
+        raise RuntimeError("tick blew up")
+
+    monkeypatch.setattr(jobs_cli, "_execute", broken_execute)
+    drive = _RecordingDrive()
+
+    with pytest.raises(RuntimeError):
+        await jobs_cli.serve_tick([_profile()], drive)
+
+    assert drive.calls == ["before", "after"]

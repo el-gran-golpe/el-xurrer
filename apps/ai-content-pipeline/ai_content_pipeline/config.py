@@ -87,6 +87,14 @@ class Settings(BaseSettings):
         ge=0,
         validation_alias="FAILED_LLM_JOB_RETRY_MINUTES",
     )
+    # `jobs serve`: minutes between two Google Drive pulls (it also pulls at
+    # startup), so a hand edit made on Drive reaches the service within this
+    # time. It pushes only after a tick that changed a synced file.
+    drive_pull_interval_minutes: int = Field(
+        default=60,
+        ge=1,
+        validation_alias="DRIVE_PULL_INTERVAL_MINUTES",
+    )
     # How long a provider's model catalog and capabilities cache are considered fresh.
     model_cache_ttl_hours: int = Field(
         default=24,

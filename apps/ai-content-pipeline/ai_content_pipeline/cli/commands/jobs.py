@@ -26,6 +26,7 @@ from ai_content_pipeline.jobs.generation_backend import (
     LocalComfyBackend,
 )
 from ai_content_pipeline.jobs.queue import Job, Queue
+from ai_content_pipeline.jobs.drive_cadence import DriveCadence
 from ai_content_pipeline.jobs.serve import serve_loop, tick_lock
 from ai_content_pipeline.jobs.store import (
     ROUTINE_EVENT_KINDS,
@@ -388,26 +389,36 @@ def _write_report(rows: list[report.RunRow], command: str) -> Path:
     return report_path
 
 
-async def serve_tick(profiles: list[Profile]) -> None:
+async def serve_tick(
+    profiles: list[Profile], drive: DriveCadence | None = None
+) -> None:
     """
     One `jobs serve` tick: a `jobs run`-style pass in serve mode (see
-    `_execute`) under the jobs DB lock. Skipped, with one log line, while a
-    manual `jobs run` holds the lock. Writes a report file only when the
-    tick recorded something beyond work found already done.
+    `_execute`) under the jobs DB lock, between `drive`'s periodic pull and
+    its push-on-change. Skipped, with one log line, while a manual `jobs
+    run` holds the lock. Writes a report file only when the tick recorded
+    something beyond work found already done.
     """
     db_path = Path(settings.jobs_db_path)
     with tick_lock(db_path) as acquired:
         if not acquired:
             logger.info("jobs DB is locked by another jobs process; tick skipped")
             return
-        run_id, _rows = await _execute(
-            profiles,
-            use_initial_conditions=True,
-            refresh_model_cache=False,
-            skip_schedule=False,
-            weeks=settings.serve_weeks_ahead,
-            serve=True,
-        )
+        if drive is not None:
+            drive.before_tick()
+        try:
+            run_id, _rows = await _execute(
+                profiles,
+                use_initial_conditions=True,
+                refresh_model_cache=False,
+                skip_schedule=False,
+                weeks=settings.serve_weeks_ahead,
+                serve=True,
+            )
+        finally:
+            # A failed tick may still have written an arc or chapter.
+            if drive is not None:
+                drive.after_tick()
         store = JobStore(db_path)
         try:
             events = store.events_for_run(run_id)
@@ -543,7 +554,12 @@ async def _serve(profiles: list[Profile], max_ticks: int | None = None) -> None:
     logger.info(
         "jobs serve: one tick every {} for {} profile(s)", interval, len(profiles)
     )
-    await serve_loop(lambda: serve_tick(profiles), interval, stop, max_ticks)
+    drive = DriveCadence(
+        get_gdrive_sync(),
+        RESOURCES_DIR,
+        timedelta(minutes=settings.drive_pull_interval_minutes),
+    )
+    await serve_loop(lambda: serve_tick(profiles, drive), interval, stop, max_ticks)
     logger.info("jobs serve stopped")
 
 
