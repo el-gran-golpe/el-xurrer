@@ -1,9 +1,17 @@
 # Runs the AI content pipeline CLI in a container.
 #
 #   docker compose build
-#   docker compose run --rm pipeline jobs run            # default command
+#   docker compose up -d reconciler                      # jobs serve, always on
 #   docker compose run --rm pipeline jobs status
-#   docker compose run --rm pipeline all run_all -p 0
+#   docker compose stop reconciler && docker compose run --rm pipeline all run_all -p 0
+#
+# `reconciler` is the only service that publishes on its own. `pipeline` is
+# for one-off commands; its default command only prints the help, so a plain
+# `docker compose up` never starts a second publisher next to it. Stop the
+# reconciler before a manual `jobs run` or `all run_all` (`docker compose stop
+# reconciler`): `jobs run` refuses to start while a tick runs, but `all
+# run_all` takes no lock and by default deletes the profile's outputs, images
+# the reconciler has not published yet included.
 #
 # ComfyUI is not part of this stack: it runs on a GPU machine (by default the
 # Docker host, reached as host.docker.internal; set DOCKER_COMFY_HOST to use
@@ -17,7 +25,7 @@ services:
         APP_UID: ${APP_UID:-1000}
         APP_GID: ${APP_GID:-1000}
     image: el-xurrer-pipeline
-    command: ["jobs", "run"]
+    command: ["--help"]
     # Secrets and settings come from the repository-root .env, injected as
     # environment variables (the file itself is never copied into the image).
     env_file:
@@ -47,9 +55,23 @@ services:
       # Google Drive OAuth token (GoogleDriveSync reads ~/.config/myapp/token.json).
       # The first authorization opens a browser, so do it once on the host.
       - ${HOME}/.config/myapp:/home/app/.config/myapp
-    # Meta scheduling sleeps until each upload_time; keep the CLI attached
-    # to a TTY so loguru output is readable with `docker compose logs`.
+    # Keep the CLI attached to a TTY so loguru output is readable with
+    # `docker compose logs`.
     tty: true
+
+  # `jobs serve`: plans, generates and publishes on a tick every
+  # SERVE_TICK_MINUTES, and comes back on its own after a crash or a reboot.
+  # scripts/comfyui_for_nas.sh finds it by its container name.
+  reconciler:
+    extends:
+      service: pipeline
+    command: ["jobs", "serve"]
+    container_name: el-xurrer-jobs
+    restart: unless-stopped
+    # SIGTERM lets the tick in progress finish; this is how long Docker waits
+    # for it (enough for a publish) before killing it. A day killed mid
+    # publish is retried by the next tick.
+    stop_grace_period: 2m
 
   # Shared state for spreading the pipeline over several machines: Postgres
   # for job state and Garage as S3-compatible storage for generated files.

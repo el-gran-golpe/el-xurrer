@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
-# Serves ComfyUI from this PC (GPU) for a `jobs run` on the NAS, and powers
-# this PC off once that run has finished generating images.
+# Serves ComfyUI from this PC (GPU) for the `jobs serve` service on the NAS,
+# and powers this PC off once it has generated every pending image.
 #
 #   1. Starts ComfyUI from the sibling ../ComfyUI repo if it is not already up
 #      (listening on 0.0.0.0 so the NAS reaches it over ZeroTier).
-#   2. Watches the NAS run's state DB (inside its container) until no
+#   2. Waits for a `jobs serve` tick that started after ComfyUI was up (an
+#      earlier tick saw it down and left its images pending) and finished.
+#   3. Watches the service's state DB (inside its container) until no
 #      story/plan/generate_image job is pending or running and ComfyUI's queue
-#      is empty, for STABLE_POLLS polls in a row. The `schedule` jobs are left
-#      running on the NAS: they sleep until each upload time and do not need
-#      ComfyUI.
-#   3. Stops ComfyUI (if this script started it) and powers off after a
+#      is empty, for STABLE_POLLS polls in a row. Publishing does not need
+#      ComfyUI: the service keeps doing it on its own.
+#   4. Stops ComfyUI (if this script started it) and powers off after a
 #      countdown, which Ctrl+C cancels.
 #
-# Start the NAS run with a fixed container name so this script can find it:
-#   ssh nas 'cd /srv/apps/el-xurrer && docker compose run -d --name el-xurrer-jobs pipeline jobs run'
+# The service runs as the compose `reconciler` service, whose container name
+# (el-xurrer-jobs) is how this script finds it:
+#   ssh nas 'cd /srv/apps/el-xurrer && docker compose up -d reconciler'
 #
 # Usage: scripts/comfyui_for_nas.sh [--no-poweroff]
 # Env overrides: NAS_HOST, NAS_CONTAINER, COMFYUI_DIR, COMFY_PORT, POLL_SECONDS,
@@ -97,17 +99,19 @@ stop_comfyui() {
 # Asks the NAS for the run's state. Prints one line:
 #   absent                     container does not exist
 #   exited                     container exists but is not running
-#   starting                   running, but its jobs run has not recorded a run yet
+#   starting                   running, but no tick that started after
+#                              COMFY_UP_SINCE (and after the container
+#                              started) has finished yet
 #   active <n> <done> <failed> run recorded; n = story/plan/generate_image jobs
 #                              still pending or running; done/failed images
 # Prints nothing if SSH itself fails (e.g. Bitwarden vault locked).
 nas_state() {
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$NAS_HOST" bash -s -- "$NAS_CONTAINER" <<'REMOTE'
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$NAS_HOST" bash -s -- "$NAS_CONTAINER" "$COMFY_UP_SINCE" <<'REMOTE'
 container="$1"
 running=$(docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null) || { echo absent; exit 0; }
 [[ "$running" == "true" ]] || { echo exited; exit 0; }
 started=$(docker inspect -f '{{.State.StartedAt}}' "$container")
-docker exec -i -e CONTAINER_STARTED="$started" "$container" python - <<'PY'
+docker exec -i -e CONTAINER_STARTED="$started" -e COMFY_UP_SINCE="$2" "$container" python - <<'PY'
 import os, re, sqlite3
 from datetime import datetime
 
@@ -117,8 +121,13 @@ def parse(ts):
     return datetime.fromisoformat(ts)
 
 db = sqlite3.connect(os.environ.get("JOBS_DB_PATH", ".cache/jobs/state.db"))
-row = db.execute("SELECT started_at FROM runs ORDER BY started_at DESC LIMIT 1").fetchone()
-if row is None or parse(row[0]) < parse(os.environ["CONTAINER_STARTED"]):
+since = max(parse(os.environ["CONTAINER_STARTED"]), parse(os.environ["COMFY_UP_SINCE"]))
+finished = [
+    r[0]
+    for r in db.execute("SELECT started_at FROM runs WHERE finished_at IS NOT NULL")
+    if parse(r[0]) >= since
+]
+if not finished:
     print("starting")
 else:
     active = db.execute(
@@ -144,6 +153,7 @@ poweroff_after_countdown() {
 }
 
 start_comfyui
+COMFY_UP_SINCE="$(date -u '+%Y-%m-%dT%H:%M:%S+00:00')"
 
 log "Watching container '$NAS_CONTAINER' on '$NAS_HOST' every ${POLL_SECONDS}s (needs ${STABLE_POLLS} idle polls in a row)."
 seen_running=0
@@ -161,19 +171,19 @@ while true; do
                 log "Container '$NAS_CONTAINER' is gone; the run has ended."
                 break
             fi
-            log "Container '$NAS_CONTAINER' does not exist yet; waiting for the NAS run to be started."
+            log "Container '$NAS_CONTAINER' does not exist yet; waiting for the reconciler service to be started."
             ;;
         exited)
             if (( seen_running )); then
                 log "Container '$NAS_CONTAINER' has exited; the run has ended (check: ssh $NAS_HOST docker logs $NAS_CONTAINER)."
                 break
             fi
-            log "Container '$NAS_CONTAINER' exists but is not running (a previous run?); waiting for a new one."
+            log "Container '$NAS_CONTAINER' exists but is not running; waiting for the reconciler service to start."
             ;;
         starting)
             seen_running=1
             idle_polls=0
-            log "NAS run is starting (Drive pull / profile loading)."
+            log "Waiting for a jobs serve tick that sees ComfyUI up (one every SERVE_TICK_MINUTES)."
             ;;
         active\ *)
             seen_running=1
