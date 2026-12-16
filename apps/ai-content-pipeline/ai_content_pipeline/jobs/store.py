@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Collection
 
 from loguru import logger
 
@@ -70,6 +70,20 @@ class JobEventKind(str, Enum):
     CHAPTER_DONE = "chapter_done"
     CHAPTER_REUSED = "chapter_reused"
     STORY_FAILED = "story_failed"
+
+
+# Events a periodic `jobs serve` tick records even when nothing changed
+# (work found already done). A tick whose events are all routine is idle:
+# it writes no report file and `jobs status` skips it by default.
+ROUTINE_EVENT_KINDS = frozenset(
+    {
+        JobEventKind.PLAN_REUSED,
+        JobEventKind.PLAN_FROZEN,
+        JobEventKind.ARC_REUSED,
+        JobEventKind.CHAPTER_REUSED,
+        JobEventKind.IMAGE_REUSED,
+    }
+)
 
 
 class JobStore:
@@ -464,6 +478,31 @@ class JobStore:
             }
             for r in rows
         ]
+
+    def last_event_at(
+        self, job_id: str, kinds: Collection[JobEventKind]
+    ) -> datetime | None:
+        """When the newest event of one of `kinds` was recorded for `job_id`."""
+        if not kinds:
+            return None
+        placeholders = ", ".join("?" for _ in kinds)
+        row = self._conn.execute(
+            f"SELECT MAX(created_at) FROM job_events "
+            f"WHERE job_id = ? AND kind IN ({placeholders})",
+            (job_id, *(k.value for k in kinds)),
+        ).fetchone()
+        return datetime.fromisoformat(row[0]) if row and row[0] else None
+
+    def last_run_id_with_news(self) -> str | None:
+        """The newest run that recorded at least one non-routine event (see
+        `ROUTINE_EVENT_KINDS`), so idle `jobs serve` ticks do not hide it."""
+        placeholders = ", ".join("?" for _ in ROUTINE_EVENT_KINDS)
+        row = self._conn.execute(
+            f"SELECT run_id FROM job_events WHERE kind NOT IN ({placeholders}) "
+            f"ORDER BY id DESC LIMIT 1",
+            tuple(k.value for k in ROUTINE_EVENT_KINDS),
+        ).fetchone()
+        return row[0] if row else None
 
     def last_run_id(self) -> str | None:
         row = self._conn.execute(

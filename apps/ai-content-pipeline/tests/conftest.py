@@ -36,6 +36,18 @@ def _no_external_network(monkeypatch):
     monkeypatch.setattr(socket.socket, "connect", guarded_connect)
 
 
+@pytest.fixture(autouse=True)
+def _isolated_jobs_db(monkeypatch, tmp_path):
+    """
+    Points the jobs DB (and so the `serve.lock` next to it) at a temporary
+    directory, so no test touches the developer's real `.cache/jobs/`.
+    Tests that need a specific path still override it.
+    """
+    from ai_content_pipeline.config import settings
+
+    monkeypatch.setattr(settings, "jobs_db_path", tmp_path / "jobs" / "state.db")
+
+
 PROMPTS = {
     "lang": "en",
     "prompts": [

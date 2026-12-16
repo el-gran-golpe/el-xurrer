@@ -1,5 +1,6 @@
 import asyncio
-from datetime import date, datetime, timezone
+import signal
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -25,11 +26,19 @@ from ai_content_pipeline.jobs.generation_backend import (
     LocalComfyBackend,
 )
 from ai_content_pipeline.jobs.queue import Job, Queue
-from ai_content_pipeline.jobs.store import JobEventKind, JobStore, JobType
+from ai_content_pipeline.jobs.serve import serve_loop, tick_lock
+from ai_content_pipeline.jobs.store import (
+    ROUTINE_EVENT_KINDS,
+    JobEventKind,
+    JobStatus,
+    JobStore,
+    JobType,
+)
 from ai_content_pipeline.jobs.tasks import (
     ProfileJob,
     Publisher,
     StoryJob,
+    enqueue_current_week_schedules,
     parse_job_id,
     run_generate_image,
     run_plan,
@@ -65,6 +74,8 @@ def register_handlers(
     run_id: str,
     skip_schedule: bool = False,
     meta_unavailable: frozenset[str] = frozenset(),
+    wait_for_upload_time: bool = True,
+    llm_retry_after: timedelta | None = None,
 ) -> None:
     """
     Wires the 4 job types onto the queue. Concurrency is decided here, per
@@ -91,9 +102,30 @@ def register_handlers(
     jobs left `pending` for a later run. A profile in `meta_unavailable`
     (its Meta token failed validation) gets its Meta `schedule` jobs left
     the same way; its Fanvue jobs still run.
+
+    `wait_for_upload_time` is passed to `run_schedule`. With
+    `llm_retry_after`, a `story` or `plan` job that failed less than that
+    long ago is left `failed` for a later run instead of calling the LLM
+    again.
     """
 
+    def failed_recently(job: Job, failure: JobEventKind) -> bool:
+        if llm_retry_after is None or store.status(job.id) is not JobStatus.FAILED:
+            return False
+        failed_at = store.last_event_at(job.id, [failure])
+        if (
+            failed_at is None
+            or datetime.now(timezone.utc) - failed_at >= llm_retry_after
+        ):
+            return False
+        logger.info(
+            "{} failed at {}; retried after {}", job.id, failed_at, llm_retry_after
+        )
+        return True
+
     async def handle_story(batch: list[Job]) -> None:
+        if failed_recently(batch[0], JobEventKind.STORY_FAILED):
+            return
         await run_story(
             batch[0],
             store,
@@ -104,6 +136,8 @@ def register_handlers(
         )
 
     async def handle_plan(batch: list[Job]) -> None:
+        if failed_recently(batch[0], JobEventKind.PLAN_FAILED):
+            return
         await run_plan(
             batch[0],
             store,
@@ -144,7 +178,13 @@ def register_handlers(
         ):
             logger.warning("Meta token invalid; {} waits for a later run", job.id)
             return
-        await run_schedule(job, store, PUBLISHERS[job.payload.platform], run_id)
+        await run_schedule(
+            job,
+            store,
+            PUBLISHERS[job.payload.platform],
+            run_id,
+            wait_for_upload_time=wait_for_upload_time,
+        )
 
     queue.register(JobType.STORY.value, handle_story, concurrency=1)
     queue.register(JobType.PLAN.value, handle_plan, concurrency=1)
@@ -251,6 +291,8 @@ async def _execute(
     skip_schedule: bool,
     weeks: int,
     start_week: date | None = None,
+    *,
+    serve: bool = False,
 ) -> tuple[str, list[report.RunRow]]:
     """
     Runs the DAG to completion and returns `(run_id, rows)`: `rows` is this
@@ -259,6 +301,13 @@ async def _execute(
     from. The `Queue` itself swallows handler exceptions (logging them and
     moving on, so one failed node does not kill the whole run) — `job_events`
     is how failures still surface here instead of being silently absorbed.
+
+    `serve=True` is one `jobs serve` tick: it never sleeps until an upload
+    time (Meta posts only the days already due), tolerates ComfyUI being
+    down and a failing Meta token per profile, re-enqueues the unfinished
+    `schedule` jobs of the week in progress, and spaces out retries of
+    failed LLM jobs. If the pass itself raises, the run is recorded as
+    `failed` before the error propagates.
     """
     db_path = Path(settings.jobs_db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -273,6 +322,7 @@ async def _execute(
             "skip_schedule": skip_schedule,
             "use_initial_conditions": use_initial_conditions,
             "refresh_model_cache": refresh_model_cache,
+            **({"serve": True} if serve else {}),
         }
     )
     queue = Queue()
@@ -280,7 +330,7 @@ async def _execute(
         register_handlers(
             queue,
             store,
-            build_backends(profiles),
+            build_backends(profiles, require_connection=not serve),
             repository=profile_repository,
             use_initial_conditions=use_initial_conditions,
             refresh_model_cache=refresh_model_cache,
@@ -289,14 +339,85 @@ async def _execute(
             schedule_concurrency=max(1, len(profiles) * len(Platform) * weeks),
             run_id=run_id,
             skip_schedule=skip_schedule,
+            meta_unavailable=(
+                meta_auth_failures(profiles)
+                if serve and not skip_schedule
+                else frozenset()
+            ),
+            wait_for_upload_time=not serve,
+            llm_retry_after=(
+                timedelta(minutes=settings.failed_llm_job_retry_minutes)
+                if serve
+                else None
+            ),
         )
         await seed_story(queue, profiles, weeks, start_week)
+        if serve:
+            await enqueue_current_week_schedules(profiles, store, queue, date.today())
         await queue.run()
         rows = report.build_run_rows(store.events_for_run(run_id))
         store.finish_run(run_id, "failed" if report.count_failures(rows) else "success")
         return run_id, rows
+    except BaseException:
+        store.finish_run(run_id, "failed")
+        raise
     finally:
         store.close()
+
+
+def _lock_busy_exit(command: str) -> typer.Exit:
+    typer.echo(
+        f"Another jobs process (jobs serve or jobs run) is using {settings.jobs_db_path}; "
+        f"`{command}` did not start. Stop the reconciler service first, or retry "
+        "once the running command ends.",
+        err=True,
+    )
+    return typer.Exit(1)
+
+
+def _write_report(rows: list[report.RunRow], command: str) -> Path:
+    table = report.render_table(rows)
+    report_dir = Path(settings.jobs_report_dir)
+    report_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    report_path = report_dir / f"{timestamp}_jobs_{command}.md"
+    report_path.write_text(
+        f"# jobs {command} — {timestamp}\n\n{table}\n", encoding="utf-8"
+    )
+    logger.info("\n{}", table)
+    return report_path
+
+
+async def serve_tick(profiles: list[Profile]) -> None:
+    """
+    One `jobs serve` tick: a `jobs run`-style pass in serve mode (see
+    `_execute`) under the jobs DB lock. Skipped, with one log line, while a
+    manual `jobs run` holds the lock. Writes a report file only when the
+    tick recorded something beyond work found already done.
+    """
+    db_path = Path(settings.jobs_db_path)
+    with tick_lock(db_path) as acquired:
+        if not acquired:
+            logger.info("jobs DB is locked by another jobs process; tick skipped")
+            return
+        run_id, _rows = await _execute(
+            profiles,
+            use_initial_conditions=True,
+            refresh_model_cache=False,
+            skip_schedule=False,
+            weeks=settings.serve_weeks_ahead,
+            serve=True,
+        )
+        store = JobStore(db_path)
+        try:
+            events = store.events_for_run(run_id)
+        finally:
+            store.close()
+    if all(JobEventKind(e["kind"]) in ROUTINE_EVENT_KINDS for e in events):
+        logger.info("Tick {}: nothing new", run_id)
+        return
+    report_path = _write_report(report.build_run_rows(events), "serve")
+    logger.info("Tick {} report: {}", run_id, report_path)
 
 
 @app.command("run")
@@ -351,32 +472,28 @@ def run(
         logger.warning("No profiles to process")
         return
 
-    if not skip_schedule:
-        # Nothing will be published in this run, so there is nothing to
-        # validate Meta auth against.
-        for profile in profiles:
-            validate_meta_profile_auth(profile)
+    with tick_lock(Path(settings.jobs_db_path)) as acquired:
+        if not acquired:
+            raise _lock_busy_exit("jobs run")
+        if not skip_schedule:
+            # Nothing will be published in this run, so there is nothing to
+            # validate Meta auth against.
+            for profile in profiles:
+                validate_meta_profile_auth(profile)
 
-    _run_id, rows = asyncio.run(
-        _execute(
-            profiles,
-            use_initial_conditions,
-            refresh_model_cache,
-            skip_schedule,
-            weeks,
-            start,
+        _run_id, rows = asyncio.run(
+            _execute(
+                profiles,
+                use_initial_conditions,
+                refresh_model_cache,
+                skip_schedule,
+                weeks,
+                start,
+            )
         )
-    )
     get_gdrive_sync().push(RESOURCES_DIR)
 
-    table = report.render_table(rows)
-    report_dir = Path(settings.jobs_report_dir)
-    report_dir.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
-    report_path = report_dir / f"{timestamp}_jobs_run.md"
-    report_path.write_text(f"# jobs run — {timestamp}\n\n{table}\n", encoding="utf-8")
-
-    logger.info("\n{}", table)
+    report_path = _write_report(rows, "run")
     failures = report.count_failures(rows)
     if failures:
         logger.error(
@@ -403,14 +520,56 @@ def seed_publications_command():
         return
 
     profiles = resolve_profiles([], None)
-    store = JobStore(db_path)
-    try:
-        seeded = seed_publications(store, profiles, now=datetime.now(timezone.utc))
-    finally:
-        store.close()
+    with tick_lock(db_path) as acquired:
+        if not acquired:
+            raise _lock_busy_exit("jobs seed-publications")
+        store = JobStore(db_path)
+        try:
+            seeded = seed_publications(store, profiles, now=datetime.now(timezone.utc))
+        finally:
+            store.close()
     for profile_name, platform, week, day in seeded:
         typer.echo(f"{profile_name} {platform.value} {week} {day}")
     typer.echo(f"Seeded {len(seeded)} day(s) as published (no API was called).")
+
+
+async def _serve(profiles: list[Profile], max_ticks: int | None = None) -> None:
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        # Ends the loop after the tick in progress, never in the middle of it.
+        loop.add_signal_handler(sig, stop.set)
+    interval = timedelta(minutes=settings.serve_tick_minutes)
+    logger.info(
+        "jobs serve: one tick every {} for {} profile(s)", interval, len(profiles)
+    )
+    await serve_loop(lambda: serve_tick(profiles), interval, stop, max_ticks)
+    logger.info("jobs serve stopped")
+
+
+@app.command("serve")
+def serve() -> None:
+    """
+    Keep every loaded profile planned, generated and published, in one
+    long-running process: a tick every SERVE_TICK_MINUTES (default 15) plans
+    SERVE_WEEKS_AHEAD weeks (default 1) from the next Monday, generates the
+    images ComfyUI can make, and publishes the Meta days already due (Fanvue
+    gets the whole week with publishAt). It never sleeps until an upload
+    time, waits for ComfyUI or a valid Meta token instead of failing, and
+    retries failed LLM jobs at most every FAILED_LLM_JOB_RETRY_MINUTES.
+    A failing tick is logged and the next one runs anyway. SIGTERM/Ctrl+C
+    stop it after the tick in progress.
+    """
+    profiles = resolve_profiles([], None)
+    if not profiles:
+        logger.error("No profiles to serve")
+        raise typer.Exit(1)
+    db_path = Path(settings.jobs_db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    # An unusable jobs DB is the one error no tick can recover from: fail at
+    # startup so the container restart policy and its logs show it.
+    JobStore(db_path).close()
+    asyncio.run(_serve(profiles))
 
 
 @app.command("status")
@@ -447,7 +606,14 @@ def status(
             typer.echo(report.render_runs_list(store.list_runs(limit)))
             return
 
-        target_run_id = run or store.last_run_id()
+        last = store.list_runs(1)
+        if last:
+            typer.echo(
+                f"Last run or jobs serve tick: {last[0]['started_at']} "
+                f"({last[0]['outcome'] or 'in progress'})\n"
+            )
+        # Idle `jobs serve` ticks would otherwise always be the last run.
+        target_run_id = run or store.last_run_id_with_news() or store.last_run_id()
         if target_run_id is None:
             typer.echo("No runs recorded yet.")
         else:
