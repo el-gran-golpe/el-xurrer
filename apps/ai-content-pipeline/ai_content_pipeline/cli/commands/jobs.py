@@ -64,6 +64,7 @@ def register_handlers(
     schedule_concurrency: int,
     run_id: str,
     skip_schedule: bool = False,
+    meta_unavailable: frozenset[str] = frozenset(),
 ) -> None:
     """
     Wires the 4 job types onto the queue. Concurrency is decided here, per
@@ -84,6 +85,12 @@ def register_handlers(
       outstanding at once (one per planned week), so the caller multiplies
       its worker count by `weeks` too — otherwise week 1's Meta sleep would
       block week 2's schedule job for the same profile+platform.
+
+    A profile with no entry in `backends` (ComfyUI was unreachable, see
+    `build_backends(require_connection=False)`) gets its `generate_image`
+    jobs left `pending` for a later run. A profile in `meta_unavailable`
+    (its Meta token failed validation) gets its Meta `schedule` jobs left
+    the same way; its Fanvue jobs still run.
     """
 
     async def handle_story(batch: list[Job]) -> None:
@@ -109,9 +116,11 @@ def register_handlers(
 
     async def handle_generate_image(batch: list[Job]) -> None:
         job = batch[0]
-        await run_generate_image(
-            job, store, queue, backends[job.payload.profile.name], run_id
-        )
+        backend = backends.get(job.payload.profile.name)
+        if backend is None:
+            logger.debug("No image backend; {} waits for a later run", job.id)
+            return
+        await run_generate_image(job, store, queue, backend, run_id)
 
     async def handle_schedule(batch: list[Job]) -> None:
         job = batch[0]
@@ -128,6 +137,12 @@ def register_handlers(
                 payload.week,
                 JobEventKind.SCHEDULE_SKIPPED,
             )
+            return
+        if (
+            payload.platform is Platform.META
+            and payload.profile.name in meta_unavailable
+        ):
+            logger.warning("Meta token invalid; {} waits for a later run", job.id)
             return
         await run_schedule(job, store, PUBLISHERS[job.payload.platform], run_id)
 
@@ -180,11 +195,17 @@ async def seed_story(
         )
 
 
-def build_backends(profiles: list[Profile]) -> dict[str, GenerationBackend]:
+def build_backends(
+    profiles: list[Profile], *, require_connection: bool = True
+) -> dict[str, GenerationBackend]:
     """
     One backend per profile, because the ComfyUI workflow is per profile
     (`{profile}_comfyworkflow.json`). Connection is checked once up front so a
     ComfyUI that is down fails before any planning burns LLM quota.
+
+    With `require_connection=False` (a periodic caller, for which the GPU
+    machine being off is normal) a ComfyUI that is down is logged and no
+    backend is returned, so image jobs wait for a later run instead.
     """
     backends: dict[str, GenerationBackend] = {}
     for profile in profiles:
@@ -196,9 +217,31 @@ def build_backends(profiles: list[Profile]) -> dict[str, GenerationBackend]:
             server_port=settings.comfy_port,
         )
         if not backends:
-            client.check_connection()
+            try:
+                client.check_connection()
+            except RuntimeError as e:
+                if require_connection:
+                    raise
+                logger.warning("ComfyUI is down; images wait for a later run: {}", e)
+                return {}
         backends[profile.name] = LocalComfyBackend(client)
     return backends
+
+
+def meta_auth_failures(profiles: list[Profile]) -> frozenset[str]:
+    """
+    Validates every profile's Meta credentials and returns the names of the
+    ones that failed, logging each failure instead of raising, so one bad
+    token does not stop the other profiles from publishing.
+    """
+    failing = set()
+    for profile in profiles:
+        try:
+            validate_meta_profile_auth(profile)
+        except Exception as e:
+            logger.error("Meta auth failed for {}: {}", profile.name, e)
+            failing.add(profile.name)
+    return frozenset(failing)
 
 
 async def _execute(
