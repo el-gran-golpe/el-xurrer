@@ -110,6 +110,30 @@ class Publication(BaseModel):
         return paths
 
 
+def read_upload_time(day_folder: Path) -> datetime:
+    """
+    The `upload_time` of one `day_N` folder, from its `upload_times.txt`.
+    A trailing `Z` means UTC; a time without offset is naive (local time).
+    Raises `OSError`/`ValueError` when the file is missing or malformed.
+    """
+    return datetime.fromisoformat(
+        (day_folder / "upload_times.txt")
+        .read_text(encoding="utf-8")
+        .strip()
+        .replace("Z", "+00:00")
+    )
+
+
+def is_due(upload_time: datetime, now: datetime | None = None) -> bool:
+    """True once `upload_time` has arrived by `now` (default: the current
+    time). A naive time is local time."""
+    if now is None:
+        return upload_time <= datetime.now(upload_time.tzinfo)
+    if upload_time.tzinfo is None:
+        now = now.astimezone().replace(tzinfo=None)
+    return upload_time <= now
+
+
 def _pending_publications(publications: list[Publication]) -> list[Publication]:
     """Drop publications whose upload_time has already passed."""
     return [
@@ -155,6 +179,7 @@ class PostingScheduler:
         resume: bool = False,
         weeks: Collection[str] | None = None,
         job_store: PublicationStore | None = None,
+        wait_for_upload_time: bool = True,
     ):
         self.platform_name = platform_name
         self.template_profiles = template_profiles
@@ -171,6 +196,13 @@ class PostingScheduler:
         # left `publishing` or `failed` is retried. `None` keeps the
         # stateless behavior of `all run_all`/`meta schedule`/`fanvue schedule`.
         self.job_store = job_store
+        # Meta has no scheduling API, so each day is posted at its
+        # `upload_time`. `True` sleeps until then, one day after another, for
+        # the whole week. `False` posts only the days already due and leaves
+        # the later ones for a later run, so a caller that runs periodically
+        # never blocks for days. Fanvue ignores it: it sends the whole week
+        # at once with `publishAt`.
+        self.wait_for_upload_time = wait_for_upload_time
 
     async def upload(self) -> None:
         results = await asyncio.gather(
@@ -196,12 +228,7 @@ class PostingScheduler:
                     (day_folder / "captions.txt").read_text(encoding="utf-8").strip()
                 )
 
-                upload_time: datetime = datetime.fromisoformat(
-                    (day_folder / "upload_times.txt")
-                    .read_text(encoding="utf-8")
-                    .strip()
-                    .replace("Z", "+00:00")
-                )
+                upload_time: datetime = read_upload_time(day_folder)
 
                 image_paths: List[Path] = (
                     list(day_folder.glob("*.png"))
@@ -319,6 +346,14 @@ class PostingScheduler:
         client = client_class(profile)
 
         for pub in publications:
+            if not self.wait_for_upload_time and not is_due(pub.upload_time):
+                logger.info(
+                    "[{}] {} not due until {}; left for a later run",
+                    self.platform_name,
+                    pub.day_folder,
+                    pub.upload_time.isoformat(),
+                )
+                continue
             logger.info(
                 f"Uploading {pub.day_folder.name} via API on {self.platform_name}"
             )

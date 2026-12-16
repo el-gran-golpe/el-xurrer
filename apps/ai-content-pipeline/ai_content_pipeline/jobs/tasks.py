@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator, Type, Union
 
@@ -20,13 +20,18 @@ from ai_content_pipeline.integrations.meta.graph_api import MetaPublisher
 from ai_content_pipeline.jobs.generation_backend import GenerationBackend
 from ai_content_pipeline.jobs.queue import Job, Queue
 from ai_content_pipeline.jobs.store import JobEventKind, JobStatus, JobStore, JobType
+from ai_content_pipeline.llm.utils.utils import planning_week_start
 from ai_content_pipeline.planning.planning_manager import (
     PlanningManager,
     build_previous_storyline,
 )
 from ai_content_pipeline.planning.story_manager import StoryManager
 from ai_content_pipeline.profiles.repository import ProfileRepository
-from ai_content_pipeline.publishing.posting_scheduler import PostingScheduler
+from ai_content_pipeline.publishing.posting_scheduler import (
+    PostingScheduler,
+    is_due,
+    read_upload_time,
+)
 
 Publisher = Union[Type[MetaPublisher], Type[FanvueAPIPublisher]]
 
@@ -161,11 +166,20 @@ def _group_key(profile: Profile, platform: Platform, planning_hash: str) -> str:
     return f"{profile.name}:{platform.value}:{planning_hash}"
 
 
+class ScheduleWaiting(Exception):
+    """A `schedule` job published every day already due; the remaining days
+    of its week are still in the future, so a later run must finish it."""
+
+
 @contextmanager
 def _running(store: JobStore, job_id: str) -> Iterator[None]:
     store.mark_running(job_id)
     try:
         yield
+    except ScheduleWaiting:
+        # Not a failure: the job only waits for future days.
+        store.mark_pending(job_id)
+        raise
     except Exception as e:
         # httpx/transport errors often have an empty str(); keep the type name.
         store.mark_failed(job_id, f"{type(e).__name__}: {e}")
@@ -724,11 +738,79 @@ async def _enqueue_schedule(
     )
 
 
+async def enqueue_current_week_schedules(
+    profiles: list[Profile], store: JobStore, queue: Queue, today: date
+) -> None:
+    """
+    Resumes the week in progress, which no planning chain covers any more:
+    each run's story -> plan -> images chain starts at
+    `planning_week_start(today)`, the next Monday, so after a restart (or
+    any run after Monday) nothing else would come back to it.
+
+    - Its unfinished `schedule` jobs (`pending`, `running` or `failed`) are
+      enqueued again: its days are published by several runs over the week.
+    - A platform whose `plan` is `done` but has no `schedule` row yet (its
+      images never all finished, e.g. ComfyUI was down through Monday) gets
+      its `plan` enqueued again instead, since its `schedule` cannot start
+      before its images exist: that reuses the saved plan (a started week
+      is never re-planned) and fans out only the missing images, whose
+      fan-in then enqueues the `schedule`.
+
+    On a Monday the week in progress is the planning target itself, and its
+    own chain does all this; doing it here too would run two jobs for one
+    week, so it does nothing. Earlier weeks are left alone: their days are
+    past and must not go out late. A week never planned, or whose plan
+    failed, is skipped.
+    """
+    week_start = today - timedelta(days=today.weekday())
+    if week_start == planning_week_start(today):
+        return
+    week = week_start.isoformat()
+    for profile in profiles:
+        for platform in Platform:
+            payload = ProfileJob(profile=profile, platform=platform, week=week)
+            job_id = schedule_job_id(profile, platform, week)
+            status = store.status(job_id)
+            if status is None:
+                plan_id = plan_job_id(profile, platform, week)
+                if store.status(plan_id) is JobStatus.DONE:
+                    logger.info("Resuming the images of {}", plan_id)
+                    await queue.enqueue(
+                        JobType.PLAN.value, Job(id=plan_id, payload=payload)
+                    )
+                continue
+            if status is JobStatus.DONE:
+                continue
+            # The stored hash keeps `create` from treating it as a re-plan.
+            store.create(
+                job_id,
+                JobType.SCHEDULE,
+                profile.name,
+                platform,
+                store.params_hash(job_id),
+            )
+            logger.info("Enqueueing {} again (was {})", job_id, status.value)
+            await queue.enqueue(JobType.SCHEDULE.value, Job(id=job_id, payload=payload))
+
+
 class PublicationIncomplete(Exception):
     """A `schedule` job ended with days of its week not published."""
 
 
-def _raise_if_unpublished(store: JobStore, payload: ProfileJob) -> None:
+def _not_yet_due(day_folder: Path, now: datetime) -> bool:
+    try:
+        return not is_due(read_upload_time(day_folder), now)
+    except (OSError, ValueError):
+        # An unreadable upload time is a broken day, never a waiting one.
+        return False
+
+
+def _raise_if_unpublished(
+    store: JobStore,
+    payload: ProfileJob,
+    wait_for_upload_time: bool = True,
+    started_at: datetime | None = None,
+) -> None:
     """
     Fails the `schedule` job unless every `day_N` folder of its week is
     `published` in the store. `PostingScheduler` logs and moves on when a day
@@ -736,6 +818,15 @@ def _raise_if_unpublished(store: JobStore, payload: ProfileJob) -> None:
     end `done` with posts missing; `failed` makes the next `jobs run` retry
     it (`JobStore.create` resets `failed` to `pending`), and the store skips
     the days already out.
+
+    Without `wait_for_upload_time`, Meta days whose `upload_time` was still
+    in the future when the run started (`started_at`) are expected to be
+    unpublished: when they are the only ones missing, it raises
+    `ScheduleWaiting` instead, which leaves the job `pending` for a later
+    run. Deciding against the start time, not the time of this check, keeps
+    a day that became due while earlier days uploaded from counting as a
+    failure. Fanvue gets the whole week at once, so its missing days are
+    always a failure.
     """
     week_folder = _publications_dir(payload.profile, payload.platform) / payload.week
     days = (
@@ -749,6 +840,19 @@ def _raise_if_unpublished(store: JobStore, payload: ProfileJob) -> None:
         days
         - store.published_days(payload.profile.name, payload.platform, payload.week)
     )
+    if (
+        missing
+        and not wait_for_upload_time
+        and payload.platform is Platform.META
+        and all(
+            _not_yet_due(week_folder / day, started_at or datetime.now(timezone.utc))
+            for day in missing
+        )
+    ):
+        raise ScheduleWaiting(
+            f"{payload.profile.name} {payload.platform.value} week {payload.week}: "
+            f"{', '.join(missing)} not due yet"
+        )
     if missing:
         raise PublicationIncomplete(
             f"Not published for {payload.profile.name} {payload.platform.value} "
@@ -757,7 +861,11 @@ def _raise_if_unpublished(store: JobStore, payload: ProfileJob) -> None:
 
 
 async def run_schedule(
-    job: Job, store: JobStore, publisher: Publisher, run_id: str
+    job: Job,
+    store: JobStore,
+    publisher: Publisher,
+    run_id: str,
+    wait_for_upload_time: bool = True,
 ) -> None:
     """
     Uploads/schedules one profile+platform, same call as pipeline.schedule,
@@ -771,8 +879,14 @@ async def run_schedule(
     `running` by a killed process is enqueued again, and not when a re-plan
     resets the job to `pending`. The job only ends `done` once every day of
     its week is published (`_raise_if_unpublished`).
+
+    `wait_for_upload_time=False` publishes only the days already due (see
+    `PostingScheduler`) and, when only future days are left, returns with
+    the job back to `pending` and no event recorded, so a periodic caller
+    runs it again later without counting a failure.
     """
     payload: ProfileJob = job.payload
+    started_at = datetime.now(timezone.utc)
     try:
         with _running(store, job.id):
             await PostingScheduler(
@@ -781,8 +895,12 @@ async def run_schedule(
                 publisher=publisher,
                 weeks={payload.week},
                 job_store=store,
+                wait_for_upload_time=wait_for_upload_time,
             ).upload()
-            _raise_if_unpublished(store, payload)
+            _raise_if_unpublished(store, payload, wait_for_upload_time, started_at)
+    except ScheduleWaiting as waiting:
+        logger.info("Schedule waiting: {}", waiting)
+        return
     except Exception as e:
         store.record_event(
             run_id,

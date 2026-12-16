@@ -232,6 +232,14 @@ class JobStore:
         )
         self._conn.commit()
 
+    def mark_pending(self, job_id: str) -> None:
+        """Back to `pending` after a run that left work for a later run."""
+        self._conn.execute(
+            "UPDATE jobs SET status = ?, error = NULL WHERE id = ?",
+            (JobStatus.PENDING, job_id),
+        )
+        self._conn.commit()
+
     def mark_failed(self, job_id: str, error: str) -> None:
         self._conn.execute(
             "UPDATE jobs SET status = ?, error = ? WHERE id = ?",
