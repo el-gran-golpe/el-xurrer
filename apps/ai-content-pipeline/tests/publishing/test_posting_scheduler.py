@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from ai_content_pipeline.domain.types import Platform
+from ai_content_pipeline.jobs.store import JobStore
 from ai_content_pipeline.publishing.posting_scheduler import (
     PostingScheduler,
     _iter_day_folders,
@@ -175,3 +176,215 @@ async def test_fanvue_publishes_a_past_due_day_now_and_schedules_a_future_one():
     )
 
     assert sent == [None, "2099-01-01T18:00:00Z"]
+
+
+# ---------------- job_store: never publish a day twice, never lose one ----------------
+
+WEEK = "2026-10-12"
+
+
+def _publication(week: str, day: int, upload_time: datetime) -> SimpleNamespace:
+    return SimpleNamespace(
+        day_folder=Path("publications") / week / f"day_{day}",
+        upload_time=upload_time,
+        image_paths=[Path("pic.jpeg")],
+        caption_text=f"caption {day}",
+    )
+
+
+def _write_week(outputs: Path, week: str, upload_times: list[str]) -> None:
+    for day, upload_time in enumerate(upload_times, start=1):
+        folder = outputs / "publications" / week / f"day_{day}"
+        folder.mkdir(parents=True)
+        (folder / "captions.txt").write_text(f"caption {day}", encoding="utf-8")
+        (folder / "upload_times.txt").write_text(upload_time, encoding="utf-8")
+        (folder / "pic.jpeg").write_bytes(b"jpeg")
+
+
+class FakeMetaClient:
+    """Stands in for MetaPublisher: records calls, never touches the network."""
+
+    calls: list[str] = []
+    fail_captions: set[str] = set()
+
+    def __init__(self, profile):
+        pass
+
+    async def upload_publication(self, image_paths, caption, upload_time):
+        FakeMetaClient.calls.append(caption)
+        if caption in FakeMetaClient.fail_captions:
+            raise RuntimeError("meta is down")
+        return {"instagram": {"id": f"ig-{caption}", "status": "published"}}
+
+
+class FakeFanvueClient:
+    """Stands in for FanvueAPIPublisher: records calls, never touches the network."""
+
+    calls: list[str] = []
+    fail_captions: set[str] = set()
+
+    def __init__(self, profile):
+        pass
+
+    async def post_publication_batch(self, image_paths, caption, publish_at):
+        FakeFanvueClient.calls.append(caption)
+        if caption in FakeFanvueClient.fail_captions:
+            raise RuntimeError("fanvue is down")
+        return {"uuid": f"fv-{caption}"}
+
+
+@pytest.fixture(autouse=True)
+def _reset_fake_clients(monkeypatch):
+    for fake in (FakeMetaClient, FakeFanvueClient):
+        fake.calls = []
+        fake.fail_captions = set()
+    monkeypatch.setattr(
+        "ai_content_pipeline.publishing.posting_scheduler."
+        "FANVUE_UPLOAD_RETRY_BACKOFF_SECONDS",
+        0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_upload_skips_days_the_job_store_already_has_as_published(tmp_path):
+    outputs = tmp_path / "outputs"
+    _write_week(outputs, WEEK, ["2000-01-01T10:00:00Z", "2000-01-02T10:00:00Z"])
+    profile = SimpleNamespace(
+        name="haru",
+        platform_info={Platform.META: SimpleNamespace(outputs_path=outputs)},
+    )
+    store = JobStore(":memory:")
+    store.mark_published("haru", Platform.META, WEEK, "day_1", "ig-old")
+
+    await PostingScheduler(
+        template_profiles=[profile],
+        platform_name=Platform.META,
+        publisher=FakeMetaClient,
+        weeks={WEEK},
+        job_store=store,
+    ).upload()
+
+    assert FakeMetaClient.calls == ["caption 2"]
+    assert store.publication("haru", Platform.META, WEEK, "day_1")[
+        "platform_post_id"
+    ] == ("ig-old")
+    assert store.published_days("haru", Platform.META, WEEK) == {"day_1", "day_2"}
+
+
+@pytest.mark.asyncio
+async def test_meta_publishes_every_overdue_day_in_order_and_records_each_id():
+    store = JobStore(":memory:")
+    past = datetime.now(timezone.utc) - timedelta(days=2)
+    publications = [
+        _publication(WEEK, day, past + timedelta(days=day)) for day in (1, 2)
+    ]
+    scheduler = PostingScheduler(
+        template_profiles=[],
+        platform_name=Platform.META,
+        publisher=FakeMetaClient,
+        job_store=store,
+    )
+
+    await scheduler._upload_via_api(publications, FakeMetaClient, _profile("haru"))
+
+    assert FakeMetaClient.calls == ["caption 1", "caption 2"]
+    for day in ("day_1", "day_2"):
+        row = store.publication("haru", Platform.META, WEEK, day)
+        assert row["status"] == "published"
+        assert row["platform_post_id"] == f"ig-caption {day[-1]}"
+        assert row["attempts"] == 1
+
+
+@pytest.mark.asyncio
+async def test_meta_records_a_failed_day_and_keeps_publishing_the_rest():
+    store = JobStore(":memory:")
+    FakeMetaClient.fail_captions = {"caption 1"}
+    past = datetime.now(timezone.utc) - timedelta(hours=1)
+    publications = [_publication(WEEK, day, past) for day in (1, 2)]
+    scheduler = PostingScheduler(
+        template_profiles=[],
+        platform_name=Platform.META,
+        publisher=FakeMetaClient,
+        job_store=store,
+    )
+
+    await scheduler._upload_via_api(publications, FakeMetaClient, _profile("haru"))
+
+    failed = store.publication("haru", Platform.META, WEEK, "day_1")
+    assert failed["status"] == "failed"
+    assert "meta is down" in failed["error"]
+    assert store.published_days("haru", Platform.META, WEEK) == {"day_2"}
+
+
+@pytest.mark.asyncio
+async def test_a_day_left_publishing_or_failed_is_retried(tmp_path):
+    """At least once: a run killed between the API call and `published`
+    leaves `publishing`, and that day is published again rather than lost."""
+    outputs = tmp_path / "outputs"
+    _write_week(outputs, WEEK, ["2000-01-01T10:00:00Z", "2000-01-02T10:00:00Z"])
+    profile = SimpleNamespace(
+        name="haru",
+        platform_info={Platform.META: SimpleNamespace(outputs_path=outputs)},
+    )
+    store = JobStore(":memory:")
+    store.mark_publishing("haru", Platform.META, WEEK, "day_1")
+    store.mark_publishing("haru", Platform.META, WEEK, "day_2")
+    store.mark_publication_failed("haru", Platform.META, WEEK, "day_2", "boom")
+
+    await PostingScheduler(
+        template_profiles=[profile],
+        platform_name=Platform.META,
+        publisher=FakeMetaClient,
+        weeks={WEEK},
+        job_store=store,
+    ).upload()
+
+    assert FakeMetaClient.calls == ["caption 1", "caption 2"]
+    assert store.published_days("haru", Platform.META, WEEK) == {"day_1", "day_2"}
+    assert store.publication("haru", Platform.META, WEEK, "day_1")["attempts"] == 2
+
+
+@pytest.mark.asyncio
+async def test_fanvue_records_the_post_uuid_and_a_day_that_exhausts_its_retries():
+    store = JobStore(":memory:")
+    FakeFanvueClient.fail_captions = {"caption 2"}
+    future = datetime(2099, 1, 1, 18, 0, tzinfo=timezone.utc)
+    publications = [_publication(WEEK, day, future) for day in (1, 2)]
+    scheduler = PostingScheduler(
+        template_profiles=[],
+        platform_name=Platform.FANVUE,
+        publisher=FakeFanvueClient,
+        job_store=store,
+    )
+
+    await scheduler._upload_via_fanvue_api(
+        publications, FakeFanvueClient, _profile("haru")
+    )
+
+    assert FakeFanvueClient.calls == ["caption 1"] + ["caption 2"] * 3
+    published = store.publication("haru", Platform.FANVUE, WEEK, "day_1")
+    assert published["platform_post_id"] == "fv-caption 1"
+    failed = store.publication("haru", Platform.FANVUE, WEEK, "day_2")
+    assert failed["status"] == "failed"
+    assert failed["attempts"] == 1
+    assert "fanvue is down" in failed["error"]
+
+
+@pytest.mark.asyncio
+async def test_without_a_job_store_every_day_is_still_published(tmp_path):
+    """`all run_all`, `meta schedule` and `fanvue schedule` pass no job_store
+    and keep today's behavior."""
+    outputs = tmp_path / "outputs"
+    _write_week(outputs, WEEK, ["2000-01-01T10:00:00Z", "2000-01-02T10:00:00Z"])
+    profile = SimpleNamespace(
+        name="haru",
+        platform_info={Platform.FANVUE: SimpleNamespace(outputs_path=outputs)},
+    )
+
+    await PostingScheduler(
+        template_profiles=[profile],
+        platform_name=Platform.FANVUE,
+        publisher=FakeFanvueClient,
+    ).upload()
+
+    assert FakeFanvueClient.calls == ["caption 1", "caption 2"]

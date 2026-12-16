@@ -1,7 +1,13 @@
 import sqlite3
 
 from ai_content_pipeline.domain.types import Platform
-from ai_content_pipeline.jobs.store import JobEventKind, JobStatus, JobStore, JobType
+from ai_content_pipeline.jobs.store import (
+    JobEventKind,
+    JobStatus,
+    JobStore,
+    JobType,
+    PublicationStatus,
+)
 
 
 def _store() -> JobStore:
@@ -465,3 +471,80 @@ def test_schema_upgrade_is_a_noop_on_a_db_already_on_the_current_shape(tmp_path)
 
     status = store.create("story:haru:2026-10-05", JobType.STORY, "haru", None)
     assert status is JobStatus.PENDING
+
+
+# ---------------- publications (per-day publishing record) ----------------
+
+
+def test_unknown_publication_has_no_status():
+    store = _store()
+    assert (
+        store.publication_status("haru", Platform.META, "2026-10-12", "day_1") is None
+    )
+
+
+def test_publishing_then_published_records_the_platform_post_id():
+    store = _store()
+    key = ("haru", Platform.META, "2026-10-12", "day_1")
+
+    store.mark_publishing(*key)
+    assert store.publication_status(*key) is PublicationStatus.PUBLISHING
+
+    store.mark_published(*key, platform_post_id="ig-123")
+    assert store.publication_status(*key) is PublicationStatus.PUBLISHED
+    assert store.publication(*key)["platform_post_id"] == "ig-123"
+    assert store.publication(*key)["attempts"] == 1
+
+
+def test_a_failed_publication_keeps_its_error_and_counts_each_attempt():
+    store = _store()
+    key = ("haru", Platform.FANVUE, "2026-10-12", "day_2")
+
+    store.mark_publishing(*key)
+    store.mark_publication_failed(*key, "fanvue is down")
+    store.mark_publishing(*key)
+
+    row = store.publication(*key)
+    assert row["status"] == PublicationStatus.PUBLISHING.value
+    assert row["attempts"] == 2
+    assert row["error"] is None
+
+
+def test_published_days_only_lists_published_days_of_that_week():
+    store = _store()
+    store.mark_published("haru", Platform.META, "2026-10-12", "day_1")
+    store.mark_publishing("haru", Platform.META, "2026-10-12", "day_2")
+    store.mark_publishing("haru", Platform.META, "2026-10-12", "day_3")
+    store.mark_publication_failed("haru", Platform.META, "2026-10-12", "day_3", "boom")
+    store.mark_published("haru", Platform.META, "2026-10-19", "day_1")
+    store.mark_published("haru", Platform.FANVUE, "2026-10-12", "day_4")
+
+    assert store.published_days("haru", Platform.META, "2026-10-12") == {"day_1"}
+
+
+def test_a_seeded_publication_has_no_post_id_and_keeps_its_note():
+    store = _store()
+    store.mark_published("haru", Platform.META, "2026-10-12", "day_1", note="seeded")
+
+    row = store.publication("haru", Platform.META, "2026-10-12", "day_1")
+    assert row["status"] == PublicationStatus.PUBLISHED.value
+    assert row["platform_post_id"] is None
+    assert row["note"] == "seeded"
+    assert row["attempts"] == 0
+
+
+def test_publications_table_is_added_to_an_existing_db_without_touching_jobs(
+    tmp_path,
+):
+    db = tmp_path / "state.db"
+    first = JobStore(db)
+    first.create("plan:haru:meta:2026-10-12", JobType.PLAN, "haru", Platform.META)
+    first._conn.execute("DROP TABLE publications")
+    first._conn.commit()
+    first.close()
+
+    reopened = JobStore(db)
+
+    assert reopened.status("plan:haru:meta:2026-10-12") is JobStatus.PENDING
+    reopened.mark_published("haru", Platform.META, "2026-10-12", "day_1")
+    assert reopened.published_days("haru", Platform.META, "2026-10-12") == {"day_1"}
