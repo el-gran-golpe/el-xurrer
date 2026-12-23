@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
 
@@ -5,7 +6,9 @@ from loguru import logger
 
 from ai_content_pipeline.llm.api_keys import api_keys
 from ai_content_pipeline.llm.base_llm import BaseLLM
+from ai_content_pipeline.config import settings
 from ai_content_pipeline.llm.retry import GenerationFailedError, generate_with_retries
+from ai_content_pipeline.llm.review import TextReviewer, Verdict, to_json
 from ai_content_pipeline.llm.routing.model_router import ModelRouter
 from ai_content_pipeline.llm.utils.utils import planning_week_start
 from ai_content_pipeline.domain.types import Platform, PlatformProfile, Profile
@@ -23,6 +26,19 @@ from ai_content_pipeline.profiles.repository import ProfileRepository
 # in `llm/retry.py:generate_with_retries`, shared with `StoryManager`'s arc
 # and chapter generation.
 MAX_PLAN_ATTEMPTS = 5
+
+# What the AI reviewer checks in a week plan (`llm/review.py`), plus the
+# platform's own check below.
+_PLAN_CHECKS = [
+    "follows the storyline in the context day by day: each day's posts show "
+    "what happens in the story that day;",
+    "keeps the persona and the platform notes given in the context;",
+]
+_PLATFORM_CHECKS = {
+    Platform.META: "is safe for work, as Instagram requires: no nudity, no "
+    "sexual content and no explicit language in any caption or image "
+    "description.",
+}
 
 
 @dataclass(frozen=True)
@@ -42,6 +58,9 @@ class PlanOutcome:
     used_fallback: bool
     pinned_corrections: int
     invalid_attempts: list[str] = field(default_factory=list)
+    # Why a human should look at the plan: the AI reviewer doubted it or
+    # rejected it on every attempt. None when it passed or was not reviewed.
+    review: str | None = None
 
 
 class PlanningFailedError(ValueError):
@@ -243,6 +262,27 @@ class PlanningManager:
                 )
             return plan
 
+        review: Callable[[WeekPlan], Verdict] | None = None
+        if settings.text_review_enabled:
+            # Same router as the plan, so a sensitive plan (Fanvue) only
+            # reaches uncensored models.
+            reviewer = TextReviewer(
+                llm.model_router,
+                sensitive=any(item.is_sensitive_content for item in llm.prompts),
+            )
+            checks = _PLAN_CHECKS + [
+                check
+                for platform, check in _PLATFORM_CHECKS.items()
+                if platform is self.platform_name
+            ]
+
+            def review(plan: WeekPlan) -> Verdict:
+                return reviewer.review(
+                    llm.previous_storyline,
+                    to_json(plan.model_dump(mode="json")),
+                    checks,
+                )
+
         try:
             retried = generate_with_retries(
                 llm,
@@ -252,6 +292,7 @@ class PlanningManager:
                     f"plan for {profile.name} {self.platform_name.value} "
                     f"week {week_key}"
                 ),
+                review=review,
             )
         except GenerationFailedError as e:
             raise PlanningFailedError(str(e), e.invalid_attempts) from e
@@ -265,5 +306,6 @@ class PlanningManager:
             used_fallback=retried.used_fallback,
             pinned_corrections=len(pinned_corrections),
             invalid_attempts=retried.invalid_attempts,
+            review=retried.review,
         )
         return retried.value, outcome

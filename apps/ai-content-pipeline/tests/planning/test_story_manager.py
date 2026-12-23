@@ -1068,3 +1068,76 @@ def test_angle_refresh_retries_a_reply_with_the_wrong_days(profile: Profile):
 
     assert result.days[2].angles == angles
     assert len(FakeModelRouter.excluded) == 1
+
+
+# ---------------- AI review ----------------
+
+
+class _FakeReviewer:
+    calls: list = []
+    verdicts: list = []
+
+    def __init__(self, router, *, sensitive):
+        self.sensitive = sensitive
+
+    def review(self, context, candidate, checks):
+        _FakeReviewer.calls.append(
+            (context, json.loads(candidate), checks, self.sensitive)
+        )
+        return _FakeReviewer.verdicts.pop(0)
+
+
+def test_a_week_of_days_is_reviewed_against_its_brief(profile: Profile, monkeypatch):
+    from ai_content_pipeline.config import settings
+    from ai_content_pipeline.llm.review import ReviewStatus, Verdict
+
+    monkeypatch.setattr(settings, "text_review_enabled", True)
+    monkeypatch.setattr(story_manager_module, "TextReviewer", _FakeReviewer)
+    _FakeReviewer.calls = []
+    _FakeReviewer.verdicts = [Verdict(ReviewStatus.DOUBT, "Day 3 skips the conflict.")]
+    arc = _chapter_with_brief(profile)
+    write_week_brief(
+        profile,
+        "2026-10-05",
+        chapter_start_week="2026-10-05",
+        arc_start_week=arc.start_week,
+    )
+    FakeBaseLLM.replies["chapter_week_0"] = [_chapter_week_reply("2026-10-05", 0)]
+
+    chapter, outcome = _manager(profile).write_chapter_week(arc, "2026-10-05")
+
+    ((context, candidate, checks, sensitive),) = _FakeReviewer.calls
+    assert context == FakeBaseLLM.instances[0].previous_storyline
+    assert "This week's brief: Week 2026-10-05" in context
+    assert [day["date"] for day in candidate] == [day.date for day in chapter.days[:7]]
+    assert checks == story_manager_module._CHAPTER_WEEK_CHECKS
+    assert sensitive is True
+    assert outcome is not None
+    assert outcome.reviews == {"2026-10-05": "Day 3 skips the conflict."}
+    assert chapter.has_week("2026-10-05")
+
+
+def test_a_chapter_written_with_its_brief_keeps_the_reviews_of_its_weeks(
+    profile: Profile, monkeypatch
+):
+    from ai_content_pipeline.config import settings
+    from ai_content_pipeline.llm.review import ReviewStatus, Verdict
+
+    monkeypatch.setattr(settings, "text_review_enabled", True)
+    monkeypatch.setattr(story_manager_module, "TextReviewer", _FakeReviewer)
+    _FakeReviewer.calls = []
+    pass_ = Verdict(ReviewStatus.PASS, "")
+    _FakeReviewer.verdicts = [
+        Verdict(ReviewStatus.DOUBT, "Day 2 is flat."),
+        pass_,
+        pass_,
+        pass_,
+    ]
+    arc = write_arc(profile, "2026-10-05", weeks=12)
+    _set_chapter_replies("2026-10-05", weeks=4)
+
+    _, generated, outcome = _manager(profile).ensure_chapter(arc, "2026-10-05")
+
+    assert generated
+    assert outcome is not None
+    assert outcome.reviews == {"2026-10-05": "Day 2 is flat."}

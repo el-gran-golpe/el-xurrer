@@ -66,6 +66,18 @@ def _story_approval_off(monkeypatch):
     monkeypatch.setattr(settings, "story_approval_required", False)
 
 
+@pytest.fixture(autouse=True)
+def _text_review_off(monkeypatch):
+    """
+    Turns the AI review of chapter days and plans off (it is on by default),
+    so the scripted replies of a fake LLM are not spent on reviewer calls.
+    Tests of the review turn it back on.
+    """
+    from ai_content_pipeline.config import settings
+
+    monkeypatch.setattr(settings, "text_review_enabled", False)
+
+
 PROMPTS = {
     "lang": "en",
     "prompts": [

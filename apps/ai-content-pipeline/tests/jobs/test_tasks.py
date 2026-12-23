@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import json
 import sqlite3
 from datetime import date, datetime, timedelta, timezone
@@ -129,7 +130,9 @@ def _plan_job(profile: Profile, week: str = WEEK) -> Job:
     )
 
 
-def _fake_planning_manager(monkeypatch, profile: Profile, calls: list) -> None:
+def _fake_planning_manager(
+    monkeypatch, profile: Profile, calls: list, review: str | None = None
+) -> None:
     """
     Fakes PlanningManager so these tests exercise run_plan's resume/fan-out
     wiring, not the LLM stack. Writes a plan keyed by the job's target week,
@@ -148,7 +151,8 @@ def _fake_planning_manager(monkeypatch, profile: Profile, calls: list) -> None:
                 Platform.META,
                 WeekPlan.from_planning_dict({week: PLANNING_DAYS}),
             )
-            return [_fake_outcome(profile, week)]
+            outcome = _fake_outcome(profile, week)
+            return [dataclasses.replace(outcome, review=review)]
 
     monkeypatch.setattr(tasks, "PlanningManager", FakePlanningManager)
 
@@ -917,6 +921,22 @@ async def test_run_plan_records_a_plan_done_event_with_outcome_detail(
 
 
 @pytest.mark.asyncio
+async def test_a_plan_the_ai_reviewer_doubted_records_why(profile, store, monkeypatch):
+    _fake_planning_manager(monkeypatch, profile, [], review="Day 5 may be off-story.")
+    await tasks.run_plan(
+        _plan_job(profile),
+        store,
+        FakeQueue(),
+        use_initial_conditions=True,
+        repository=repository_for(profile),
+        run_id="run1",
+    )
+
+    (event,) = _events(store, JobType.PLAN)
+    assert event["detail"]["review"] == "Day 5 may be off-story."
+
+
+@pytest.mark.asyncio
 async def test_run_plan_records_a_plan_reused_event_on_resume(
     profile, store, monkeypatch
 ):
@@ -1294,6 +1314,50 @@ async def test_run_story_generates_and_enqueues_plan_jobs_for_every_platform(
     )
     events = _events(store, JobType.STORY)
     assert [e["kind"] for e in events] == ["arc_done", "chapter_done"]
+
+
+class _ReviewedChapterStoryManager(_GeneratingStoryManager):
+    """Generates a chapter one of whose weeks the AI reviewer doubted."""
+
+    def ensure_chapter(self, arc, week, force=False):
+        chapter, generated, outcome = super().ensure_chapter(arc, week, force)
+        return (
+            chapter,
+            generated,
+            dataclasses.replace(outcome, reviews={week: "Day 3 skips the conflict."}),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("manager", "reviews"),
+    [
+        (_GeneratingStoryManager, None),
+        (_ReviewedChapterStoryManager, {WEEK: "Day 3 skips the conflict."}),
+    ],
+)
+async def test_a_generated_chapter_records_its_outcome_and_any_review(
+    profile, store, monkeypatch, manager, reviews
+):
+    monkeypatch.setattr(tasks, "StoryManager", manager)
+
+    await tasks.run_story(
+        _story_job(profile),
+        store,
+        FakeQueue(),
+        repository=repository_for(profile),
+        run_id="run1",
+    )
+
+    (event,) = [e for e in _events(store, JobType.STORY) if e["kind"] == "chapter_done"]
+    outcome = _fake_chapter_outcome(profile, WEEK)
+    expected = {
+        "start_week": WEEK,
+        "attempt": outcome.attempt,
+        "model": outcome.model,
+        "used_fallback": outcome.used_fallback,
+    }
+    assert event["detail"] == (expected | {"reviews": reviews} if reviews else expected)
 
 
 @pytest.mark.asyncio

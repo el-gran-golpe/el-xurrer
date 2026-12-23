@@ -348,7 +348,9 @@ async def run_plan(
                     "model": outcome.model,
                     "used_fallback": outcome.used_fallback,
                     "pinned_corrections": outcome.pinned_corrections,
-                },
+                }
+                # Why the AI reviewer doubted it or rejected it every time.
+                | ({"review": outcome.review} if outcome.review else {}),
             )
             for invalid_error in outcome.invalid_attempts:
                 store.record_event(
@@ -485,16 +487,7 @@ async def run_story(
                     JobEventKind.CHAPTER_DONE
                     if chapter_generated
                     else JobEventKind.CHAPTER_REUSED,
-                    detail=(
-                        {
-                            "start_week": chapter.start_week,
-                            "attempt": chapter_outcome.attempt,
-                            "model": chapter_outcome.model,
-                            "used_fallback": chapter_outcome.used_fallback,
-                        }
-                        if chapter_outcome is not None
-                        else {"start_week": chapter.start_week}
-                    ),
+                    detail=_story_detail(chapter.start_week, chapter_outcome),
                 )
     except StoryWaiting as e:
         logger.info("{} not planned yet: {}", job.id, e)
@@ -758,6 +751,9 @@ def _story_detail(
             "model": outcome.model,
             "used_fallback": outcome.used_fallback,
         }
+    if isinstance(outcome, ChapterOutcome) and outcome.reviews:
+        # Weeks the AI reviewer doubted or rejected on every attempt.
+        detail["reviews"] = outcome.reviews
     return detail
 
 

@@ -109,6 +109,13 @@ class Settings(BaseSettings):
     telegram_poll_seconds: int = Field(
         default=30, ge=1, le=50, validation_alias="TELEGRAM_POLL_SECONDS"
     )
+    # Every week of chapter days and every week plan is checked by a second
+    # LLM call against the context it was written from (`llm/review.py`): a
+    # rejection is regenerated with the reviewer's feedback, and what the
+    # reviewer doubts, or rejects on every attempt, is kept for a human.
+    text_review_enabled: bool = Field(
+        default=True, validation_alias="TEXT_REVIEW_ENABLED"
+    )
     # An arc the story step generates waits for a human approval (Telegram
     # or `jobs approve`) before its chapters and plans are written.
     story_approval_required: bool = Field(
