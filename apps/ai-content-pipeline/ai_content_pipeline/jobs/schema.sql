@@ -152,7 +152,8 @@ CREATE TABLE IF NOT EXISTS approvals (
     profile TEXT NOT NULL,
     subject TEXT NOT NULL,
     -- 'replaced': a newer request for the same slot superseded it before
-    -- anyone answered (the arc was generated again).
+    -- anyone answered (the arc was generated again), or what it was about
+    -- was discarded (`JobStore.withdraw_approval`).
     status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'replaced')),
     requested_at TEXT NOT NULL,
     decided_at TEXT,

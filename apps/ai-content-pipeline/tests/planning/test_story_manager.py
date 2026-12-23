@@ -1141,3 +1141,76 @@ def test_a_chapter_written_with_its_brief_keeps_the_reviews_of_its_weeks(
     assert generated
     assert outcome is not None
     assert outcome.reviews == {"2026-10-05": "Day 2 is flat."}
+
+
+def test_rewriting_the_last_written_week_replaces_its_days(profile: Profile):
+    arc = _chapter_with_brief(profile)
+    FakeBaseLLM.replies["chapter_week_0"] = [_chapter_week_reply("2026-10-05", 0)]
+    again = _chapter_week_reply("2026-10-05", 1)
+    for day in again["days"]:
+        day["situation"] = "rewritten " + day["situation"]
+    FakeBaseLLM.replies["chapter_week_1"] = [
+        _chapter_week_reply("2026-10-05", 1),
+        again,
+    ]
+    manager = _manager(profile)
+    manager.write_chapter_week(arc, "2026-10-05")
+    first, _ = manager.write_chapter_week(arc, "2026-10-12")
+    seen = []
+
+    chapter, outcome = manager.write_chapter_week(
+        arc,
+        "2026-10-12",
+        before_save=lambda chapter, outcome: seen.append(chapter.written_weeks),
+        rewrite=True,
+    )
+
+    assert outcome is not None
+    assert seen == [2]
+    assert chapter.days[:7] == first.days[:7]
+    assert chapter.written_weeks == 2
+    assert [day.situation for day in chapter.days[7:]] == [
+        f"rewritten situation {i}" for i in range(7, 14)
+    ]
+    saved = repository_for(profile).get_chapter_covering(profile, "2026-10-12")
+    assert saved is not None and saved.days == chapter.days
+
+
+def test_rewriting_a_week_drops_the_weeks_written_after_it(profile: Profile):
+    """The later weeks continued the days being replaced, so they go too;
+    the story step writes them again when their turn comes."""
+    arc = _chapter_with_brief(profile)
+    again = _chapter_week_reply("2026-10-05", 0)
+    for day in again["days"]:
+        day["situation"] = "rewritten " + day["situation"]
+    FakeBaseLLM.replies["chapter_week_0"] = [
+        _chapter_week_reply("2026-10-05", 0),
+        again,
+    ]
+    FakeBaseLLM.replies["chapter_week_1"] = [_chapter_week_reply("2026-10-05", 1)]
+    manager = _manager(profile)
+    manager.write_chapter_week(arc, "2026-10-05")
+    manager.write_chapter_week(arc, "2026-10-12")
+
+    chapter, outcome = manager.write_chapter_week(arc, "2026-10-05", rewrite=True)
+
+    assert outcome is not None
+    assert chapter.written_weeks == 1
+    assert [day.situation for day in chapter.days] == [
+        f"rewritten situation {i}" for i in range(7)
+    ]
+    saved = repository_for(profile).get_chapter_covering(profile, "2026-10-12")
+    assert saved is not None and not saved.has_week("2026-10-12")
+
+
+def test_a_failing_before_save_leaves_the_chapter_unwritten(profile: Profile):
+    arc = _chapter_with_brief(profile)
+    FakeBaseLLM.replies["chapter_week_0"] = [_chapter_week_reply("2026-10-05", 0)]
+
+    def refuse(chapter, outcome):
+        raise RuntimeError("could not ask")
+
+    with pytest.raises(RuntimeError, match="could not ask"):
+        _manager(profile).write_chapter_week(arc, "2026-10-05", before_save=refuse)
+
+    assert repository_for(profile).get_chapter_covering(profile, "2026-10-05") is None

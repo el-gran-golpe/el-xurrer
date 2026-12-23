@@ -379,7 +379,7 @@ async def test_a_mid_chain_story_failure_blocks_the_rest_of_the_chain_then_a_rer
             assert arc is not None
             return arc, False, None
 
-        def ensure_chapter(self, arc, week, force=False):
+        def ensure_chapter(self, arc, week, force=False, before_save=None):
             if week == week2 and week not in failed_once:
                 failed_once.add(week)
                 raise ValueError("transient story failure")

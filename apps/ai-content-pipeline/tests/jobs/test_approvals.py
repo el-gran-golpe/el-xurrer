@@ -6,10 +6,12 @@ in the jobs DB; Telegram and the CLI only call these commands.
 from datetime import timedelta
 
 import pytest
-from conftest import make_chapter_brief, make_week_brief
+from conftest import make_chapter, make_chapter_brief, make_week_brief
 
 from ai_content_pipeline.config import settings
+from ai_content_pipeline.domain.plans import WeekPlan
 from ai_content_pipeline.domain.story import Arc
+from ai_content_pipeline.domain.types import Platform
 from ai_content_pipeline.jobs import approvals
 from ai_content_pipeline.jobs.store import JobStore
 
@@ -262,3 +264,132 @@ def test_a_long_chapter_brief_request_fits_one_telegram_message():
     assert len(text) <= 4096
     assert "(cut, read it on Drive)" in text
     assert text.endswith("edit it on Drive, then approve it.")
+
+
+# ---------------- days and plans the AI reviewer flagged ----------------
+
+
+def _plan() -> WeekPlan:
+    return WeekPlan.from_planning_dict(
+        {
+            WEEK: [
+                {
+                    "day": 1,
+                    "posts": [{"title": "Morning run", "caption": "First light."}],
+                },
+                {"day": 2, "posts": [{"title": "Cafe", "caption": "Notes."}]},
+            ]
+        }
+    )
+
+
+def test_a_flagged_plan_is_held_with_the_reviewers_reason():
+    store = _store()
+
+    approval_id = approvals.request_plan_approval(
+        store, "haru", Platform.META, _plan(), "Day 2 may be off-story."
+    )
+
+    subject = approvals.plan_subject(Platform.META, WEEK)
+    assert subject == f"meta {WEEK}"
+    assert not approvals.is_approved(store, approvals.PLAN, "haru", subject)
+    (notice,) = store.unsent_notices()
+    assert notice["text"] == (
+        f"The meta plan for haru, week {WEEK}, waits for your approval "
+        f"(#{approval_id}). The AI reviewer did not pass it:\n"
+        "Day 2 may be off-story.\n\n"
+        "Day 1: Morning run: First light.\n"
+        "Day 2: Cafe: Notes.\n\n"
+        "Approve it to generate its images (its posts then go out on schedule), "
+        "or reject it to get a new plan."
+    )
+    decision = approvals.decide(store, approval_id, approve=True, by="cli")
+    assert decision.message == (
+        f"#{approval_id} plan haru meta {WEEK} approved: the next run writes its "
+        "images (its posts then go out on schedule)."
+    )
+
+
+def test_flagged_chapter_days_are_held_with_the_reviewers_reason():
+    store = _store()
+    days = make_chapter(WEEK, weeks=1).days
+
+    approval_id = approvals.request_chapter_week_approval(
+        store, "haru", WEEK, days, "Day 3 skips the conflict."
+    )
+
+    assert not approvals.is_approved(store, approvals.CHAPTER_WEEK, "haru", WEEK)
+    (notice,) = store.unsent_notices()
+    assert notice["text"].startswith(
+        f"Chapter days for haru, week {WEEK}, waits for your approval "
+        f"(#{approval_id}). The AI reviewer did not pass it:\n"
+        "Day 3 skips the conflict.\n\n"
+        f"{days[0].date}: {days[0].situation}\n"
+    )
+    assert notice["text"].endswith(
+        "Approve them to write their week's plans and the next week's days, or "
+        "reject them to get new days. To change them yourself, edit the chapter "
+        "on Drive, then approve them."
+    )
+    assert "chapter days haru" in approvals.pending_text(store)
+
+
+@pytest.mark.parametrize("kind", [approvals.PLAN, approvals.CHAPTER_WEEK])
+def test_flagged_days_and_plans_stay_held_with_the_story_gate_off(monkeypatch, kind):
+    store = _store()
+    if kind == approvals.PLAN:
+        subject = approvals.plan_subject(Platform.META, WEEK)
+        approval_id = approvals.request_plan_approval(
+            store, "haru", Platform.META, _plan(), "Unsafe for work."
+        )
+    else:
+        subject = WEEK
+        approval_id = approvals.request_chapter_week_approval(
+            store, "haru", WEEK, make_chapter(WEEK, weeks=1).days, "Flat."
+        )
+    monkeypatch.setattr(settings, "story_approval_required", False)
+
+    assert not approvals.is_approved(store, kind, "haru", subject)
+    approvals.decide(store, approval_id, approve=False, by="cli")
+    assert approvals.is_rejected(store, kind, "haru", subject)
+
+
+def test_a_withdrawn_request_counts_as_nobody_asked_and_is_not_sent():
+    store = _store()
+    days = make_chapter(WEEK, weeks=1).days
+    approval_id = approvals.request_chapter_week_approval(
+        store, "haru", WEEK, days, "Flat."
+    )
+
+    approvals.withdraw(store, approvals.CHAPTER_WEEK, "haru", WEEK)
+
+    assert approvals.is_approved(store, approvals.CHAPTER_WEEK, "haru", WEEK)
+    assert not approvals.is_rejected(store, approvals.CHAPTER_WEEK, "haru", WEEK)
+    assert store.pending_approvals() == []
+    assert store.unsent_notices() == []
+    assert not approvals.decide(store, approval_id, approve=False, by="cli").changed
+
+
+def test_withdrawing_a_rejected_request_stops_the_rewrite_it_asked_for():
+    store = _store()
+    approval_id = approvals.request_chapter_week_approval(
+        store, "haru", WEEK, make_chapter(WEEK, weeks=1).days, "Flat."
+    )
+    approvals.decide(store, approval_id, approve=False, by="cli")
+
+    approvals.withdraw(store, approvals.CHAPTER_WEEK, "haru", WEEK)
+
+    assert not approvals.is_rejected(store, approvals.CHAPTER_WEEK, "haru", WEEK)
+    assert approvals.is_approved(store, approvals.CHAPTER_WEEK, "haru", WEEK)
+
+
+def test_withdrawing_leaves_an_approved_request_approved():
+    store = _store()
+    approval_id = approvals.request_chapter_week_approval(
+        store, "haru", WEEK, make_chapter(WEEK, weeks=1).days, "Flat."
+    )
+    approvals.decide(store, approval_id, approve=True, by="cli")
+
+    approvals.withdraw(store, approvals.CHAPTER_WEEK, "haru", WEEK)
+
+    assert store.approval(approval_id)["status"] == "approved"

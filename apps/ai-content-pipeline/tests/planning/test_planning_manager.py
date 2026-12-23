@@ -751,3 +751,27 @@ def test_with_the_review_off_no_reviewer_is_asked(profile: Profile, monkeypatch)
 
     assert _FakeReviewer.calls == []
     assert outcome.review is None
+
+
+def test_before_save_sees_the_plan_first_and_a_failure_saves_nothing(
+    profile: Profile,
+):
+    seen = []
+
+    def refuse(plan, outcome):
+        seen.append((plan.week, outcome.attempt))
+        raise RuntimeError("could not ask")
+
+    with pytest.raises(RuntimeError, match="could not ask"):
+        PlanningManager(
+            template_profiles=[profile],
+            platform_name=Platform.META,
+            use_initial_conditions=True,
+            repository=repository_for(profile),
+            target_week=TARGET_WEEK,
+            before_save=refuse,
+        ).plan()
+
+    assert seen == [(TARGET_WEEK_KEY, 1)]
+    with pytest.raises(FileNotFoundError):
+        repository_for(profile).get_week_plan(profile, Platform.META, TARGET_WEEK_KEY)

@@ -131,12 +131,17 @@ def _plan_job(profile: Profile, week: str = WEEK) -> Job:
 
 
 def _fake_planning_manager(
-    monkeypatch, profile: Profile, calls: list, review: str | None = None
+    monkeypatch,
+    profile: Profile,
+    calls: list,
+    review: str | None = None,
+    fail_save: bool = False,
 ) -> None:
     """
     Fakes PlanningManager so these tests exercise run_plan's resume/fan-out
     wiring, not the LLM stack. Writes a plan keyed by the job's target week,
-    same as the real PlanningManager overriding whatever key the LLM used.
+    same as the real PlanningManager overriding whatever key the LLM used;
+    with `fail_save`, the write fails after `before_save` ran.
     """
 
     class FakePlanningManager:
@@ -146,13 +151,15 @@ def _fake_planning_manager(
         def plan(self) -> list[PlanOutcome]:
             calls.append(self.kwargs)
             week = self.kwargs["target_week"].isoformat()
-            repository_for(profile).save_week_plan(
-                profile,
-                Platform.META,
-                WeekPlan.from_planning_dict({week: PLANNING_DAYS}),
-            )
-            outcome = _fake_outcome(profile, week)
-            return [dataclasses.replace(outcome, review=review)]
+            plan = WeekPlan.from_planning_dict({week: PLANNING_DAYS})
+            outcome = dataclasses.replace(_fake_outcome(profile, week), review=review)
+            # Same order as the real one: asked first, then saved.
+            if self.kwargs.get("before_save") is not None:
+                self.kwargs["before_save"](plan, outcome)
+            if fail_save:
+                raise OSError("No space left on device")
+            repository_for(profile).save_week_plan(profile, Platform.META, plan)
+            return [outcome]
 
     monkeypatch.setattr(tasks, "PlanningManager", FakePlanningManager)
 
@@ -1264,7 +1271,7 @@ class _GeneratingStoryManager:
             before_save(arc)
         return arc, True, _fake_arc_outcome(self.profile, week)
 
-    def ensure_chapter(self, arc, week, force=False):
+    def ensure_chapter(self, arc, week, force=False, before_save=None):
         chapter = make_chapter(week, weeks=4, arc_start_week=arc.start_week)
         return chapter, True, _fake_chapter_outcome(self.profile, week)
 
@@ -1279,7 +1286,7 @@ class _ReusingStoryManager:
     def ensure_arc(self, week, force=False, before_save=None):
         return _fake_arc(week), False, None
 
-    def ensure_chapter(self, arc, week, force=False):
+    def ensure_chapter(self, arc, week, force=False, before_save=None):
         return make_chapter(week, weeks=4, arc_start_week=arc.start_week), False, None
 
 
@@ -1290,7 +1297,7 @@ class _FailingArcStoryManager:
     def ensure_arc(self, week, force=False, before_save=None):
         raise ValueError("arc generation blew up")
 
-    def ensure_chapter(self, arc, week, force=False):
+    def ensure_chapter(self, arc, week, force=False, before_save=None):
         raise AssertionError("must not be reached if the arc failed")
 
 
@@ -1319,7 +1326,7 @@ async def test_run_story_generates_and_enqueues_plan_jobs_for_every_platform(
 class _ReviewedChapterStoryManager(_GeneratingStoryManager):
     """Generates a chapter one of whose weeks the AI reviewer doubted."""
 
-    def ensure_chapter(self, arc, week, force=False):
+    def ensure_chapter(self, arc, week, force=False, before_save=None):
         chapter, generated, outcome = super().ensure_chapter(arc, week, force)
         return (
             chapter,
@@ -2017,7 +2024,7 @@ class _RecordingStoryManager:
             return arc, True, _fake_arc_outcome(self.profile, week)
         return _fake_arc(WEEK), False, None
 
-    def ensure_chapter(self, arc, week, force=False):
+    def ensure_chapter(self, arc, week, force=False, before_save=None):
         return make_chapter(week, weeks=4, arc_start_week=arc.start_week), False, None
 
 
@@ -2325,7 +2332,7 @@ class _BriefStoryManager:
         self.repository.save_chapter_brief(self.profile, brief, replace=force)
         return brief, True, _fake_chapter_outcome(self.profile, start)
 
-    def ensure_chapter(self, arc, week, force=False):
+    def ensure_chapter(self, arc, week, force=False, before_save=None):
         existing = self.repository.get_chapter_covering(self.profile, week)
         if existing is not None and existing.has_week(week) and not force:
             return existing, False, None
@@ -2353,7 +2360,7 @@ class _BriefStoryManager:
         self.repository.save_week_brief(self.profile, brief, replace=force)
         return brief, True, _fake_chapter_outcome(self.profile, week)
 
-    def write_chapter_week(self, arc, week):
+    def write_chapter_week(self, arc, week, before_save=None, rewrite=False):
         _BriefStoryManager.calls.append(("week", week, False))
         brief = self.repository.get_chapter_brief_covering(self.profile, week)
         existing = self.repository.get_chapter_covering(self.profile, week)
@@ -2674,7 +2681,7 @@ async def test_a_week_write_that_adds_no_days_fails_instead_of_looping(
         by="cli",
     )
 
-    def write_nothing(self, arc, week):
+    def write_nothing(self, arc, week, before_save=None, rewrite=False):
         _BriefStoryManager.calls.append(("week", week, False))
         return make_chapter(week, weeks=4, arc_start_week=arc.start_week), None
 
@@ -2703,3 +2710,300 @@ async def test_weeks_already_written_need_no_week_brief(
     assert all(kind != "week_brief" for kind, _, _ in brief_manager.calls)
     assert store.pending_approvals() == []
     assert len(queue.ids(JobType.PLAN)) == len(list(Platform))
+
+
+# ---------------- days and plans the AI reviewer flagged ----------------
+
+
+async def _run_plan(profile, store, queue) -> None:
+    await tasks.run_plan(
+        _plan_job(profile),
+        store,
+        queue,
+        use_initial_conditions=True,
+        repository=repository_for(profile),
+        run_id="run1",
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_flagged_plan_holds_its_images_until_a_human_approves_it(
+    profile, store, monkeypatch
+):
+    # The story gate is off (conftest): this hold does not depend on it.
+    calls: list = []
+    _fake_planning_manager(monkeypatch, profile, calls, review="Day 5 is off-story.")
+    queue = FakeQueue()
+
+    await _run_plan(profile, store, queue)
+
+    (pending,) = store.pending_approvals()
+    assert (pending["kind"], pending["subject"]) == ("plan", f"meta {WEEK}")
+    assert queue.ids(JobType.GENERATE_IMAGE) == []
+    assert (
+        store.status(tasks.plan_job_id(profile, Platform.META, WEEK)) is JobStatus.DONE
+    )
+
+    approvals.decide(store, pending["id"], approve=True, by="cli")
+    queue = FakeQueue()
+    await _run_plan(profile, store, queue)
+
+    assert len(calls) == 1  # the approved plan is the one used
+    assert queue.ids(JobType.GENERATE_IMAGE) != []
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_plan_is_planned_again_and_asked_again(
+    profile, store, monkeypatch
+):
+    calls: list = []
+    _fake_planning_manager(monkeypatch, profile, calls, review="Day 5 is off-story.")
+    await _run_plan(profile, store, FakeQueue())
+    (pending,) = store.pending_approvals()
+    approvals.decide(store, pending["id"], approve=False, by="cli")
+    # The new plan passes the AI reviewer, but a human rejected the last one.
+    _fake_planning_manager(monkeypatch, profile, calls, review=None)
+    queue = FakeQueue()
+
+    await _run_plan(profile, store, queue)
+
+    assert len(calls) == 2
+    (pending,) = store.pending_approvals()
+    assert pending["kind"] == "plan"
+    assert any(
+        "You rejected the previous plan of this week" in notice["text"]
+        for notice in store.unsent_notices()
+    )
+    assert queue.ids(JobType.GENERATE_IMAGE) == []
+
+
+@pytest.mark.asyncio
+async def test_a_replanned_week_whose_save_fails_keeps_the_rejection(
+    profile, store, monkeypatch
+):
+    """The request is made on the event loop while the worker thread waits,
+    and taken back there when the worker's save then fails: approving it
+    would release the rejected plan still on disk."""
+    calls: list = []
+    _fake_planning_manager(monkeypatch, profile, calls, review="Day 5 is off-story.")
+    await _run_plan(profile, store, FakeQueue())
+    (rejected,) = store.pending_approvals()
+    approvals.decide(store, rejected["id"], approve=False, by="cli")
+    _fake_planning_manager(monkeypatch, profile, calls, fail_save=True)
+    queue = FakeQueue()
+
+    with pytest.raises(OSError):
+        await _run_plan(profile, store, queue)
+
+    subject = f"meta {WEEK}"
+    assert _undone(store, "plan", profile.name, subject)["id"] != rejected["id"]
+    assert approvals.is_rejected(store, approvals.PLAN, profile.name, subject)
+    assert queue.ids(JobType.GENERATE_IMAGE) == []
+
+
+@pytest.mark.asyncio
+async def test_a_plan_nobody_flagged_is_not_held(profile, store, monkeypatch):
+    _fake_planning_manager(monkeypatch, profile, [])
+    queue = FakeQueue()
+
+    await _run_plan(profile, store, queue)
+
+    assert store.pending_approvals() == []
+    assert queue.ids(JobType.GENERATE_IMAGE) != []
+
+
+class _FlaggedDaysStoryManager(_GeneratingStoryManager):
+    """Writes the chapter once, with the target week flagged by the AI
+    reviewer; later calls reuse it. Rewrites go through
+    `write_chapter_week(rewrite=True)`."""
+
+    written: list = []
+    fail_save = False
+
+    def ensure_chapter(self, arc, week, force=False, before_save=None):
+        chapter = make_chapter(week, weeks=4, arc_start_week=arc.start_week)
+        if _FlaggedDaysStoryManager.written:
+            return chapter, False, None
+        outcome = dataclasses.replace(
+            _fake_chapter_outcome(self.profile, week),
+            reviews={week: "Day 3 skips the conflict."},
+        )
+        if before_save is not None:
+            before_save(chapter, outcome)
+        if _FlaggedDaysStoryManager.fail_save:
+            raise OSError("No space left on device")
+        _FlaggedDaysStoryManager.written.append(("chapter", week))
+        return chapter, True, outcome
+
+    def write_chapter_week(self, arc, week, before_save=None, rewrite=False):
+        chapter = make_chapter(week, weeks=4, arc_start_week=arc.start_week)
+        outcome = _fake_chapter_outcome(self.profile, week)
+        if before_save is not None:
+            before_save(chapter, outcome)
+        if _FlaggedDaysStoryManager.fail_save:
+            raise OSError("No space left on device")
+        _FlaggedDaysStoryManager.written.append(("week", week, rewrite))
+        return chapter, outcome
+
+
+@pytest.fixture
+def flagged_days(monkeypatch):
+    _FlaggedDaysStoryManager.written = []
+    _FlaggedDaysStoryManager.fail_save = False
+    monkeypatch.setattr(tasks, "StoryManager", _FlaggedDaysStoryManager)
+    return _FlaggedDaysStoryManager
+
+
+async def _run_story(profile, store, queue) -> None:
+    await tasks.run_story(
+        _story_job(profile),
+        store,
+        queue,
+        repository=repository_for(profile),
+        run_id="run1",
+    )
+
+
+@pytest.mark.asyncio
+async def test_flagged_days_hold_their_plans_until_a_human_approves_them(
+    profile, store, flagged_days
+):
+    queue = FakeQueue()
+
+    await _run_story(profile, store, queue)
+
+    (pending,) = store.pending_approvals()
+    assert (pending["kind"], pending["subject"]) == ("chapter_week", WEEK)
+    assert queue.ids(JobType.PLAN) == []
+    assert store.status(tasks.story_job_id(profile, WEEK)) is JobStatus.PENDING
+
+    approvals.decide(store, pending["id"], approve=True, by="cli")
+    queue = FakeQueue()
+    await _run_story(profile, store, queue)
+
+    assert sorted(queue.ids(JobType.PLAN)) == sorted(
+        tasks.plan_job_id(profile, platform, WEEK) for platform in Platform
+    )
+
+
+@pytest.mark.asyncio
+async def test_rejected_days_are_written_again_and_asked_again(
+    profile, store, flagged_days
+):
+    await _run_story(profile, store, FakeQueue())
+    (pending,) = store.pending_approvals()
+    approvals.decide(store, pending["id"], approve=False, by="cli")
+    queue = FakeQueue()
+
+    await _run_story(profile, store, queue)
+
+    assert flagged_days.written[-1] == ("week", WEEK, True)
+    (pending,) = store.pending_approvals()
+    assert (pending["kind"], pending["subject"]) == ("chapter_week", WEEK)
+    assert any(
+        "You rejected the previous days of this week" in notice["text"]
+        for notice in store.unsent_notices()
+    )
+    rewritten = [
+        e for e in _events(store, JobType.STORY) if e["detail"].get("rewritten")
+    ]
+    assert [e["detail"]["week"] for e in rewritten] == [WEEK]
+    assert queue.ids(JobType.PLAN) == []
+
+
+@pytest.mark.asyncio
+async def test_flagged_days_whose_save_fails_are_not_left_waiting(
+    profile, store, flagged_days
+):
+    flagged_days.fail_save = True
+    queue = FakeQueue()
+
+    with pytest.raises(OSError):
+        await _run_story(profile, store, queue)
+
+    _undone(store, "chapter_week", profile.name, WEEK)
+    assert approvals.is_rejected(store, approvals.CHAPTER_WEEK, profile.name, WEEK)
+    assert queue.ids(JobType.PLAN) == []
+
+
+@pytest.mark.asyncio
+async def test_rewritten_days_whose_save_fails_keep_the_rejection(
+    profile, store, flagged_days
+):
+    await _run_story(profile, store, FakeQueue())
+    (rejected,) = store.pending_approvals()
+    approvals.decide(store, rejected["id"], approve=False, by="cli")
+    flagged_days.fail_save = True
+    queue = FakeQueue()
+
+    with pytest.raises(OSError):
+        await _run_story(profile, store, queue)
+
+    latest = _undone(store, "chapter_week", profile.name, WEEK)
+    assert latest["id"] != rejected["id"]
+    assert approvals.is_rejected(store, approvals.CHAPTER_WEEK, profile.name, WEEK)
+    assert flagged_days.written == [("chapter", WEEK)]
+    assert queue.ids(JobType.PLAN) == []
+
+
+@pytest.mark.asyncio
+async def test_rejecting_days_before_later_written_weeks_drops_and_withdraws_them(
+    profile, store, flagged_days
+):
+    """With the story gate off a chapter is written whole, so a rejected week
+    can have later weeks written after it. They continued the rejected
+    days, so they are written again later and nobody is asked about their
+    old days anymore."""
+    write_chapter(profile, WEEK, weeks=4)
+    later = (date.fromisoformat(WEEK) + timedelta(weeks=1)).isoformat()
+    days = make_chapter(WEEK, weeks=4).days
+    rejected = approvals.request_chapter_week_approval(
+        store, profile.name, WEEK, days[:7], "Flat."
+    )
+    approvals.request_chapter_week_approval(
+        store, profile.name, later, days[7:14], "Also flat."
+    )
+    approvals.decide(store, rejected, approve=False, by="cli")
+    flagged_days.written = [("chapter", WEEK)]  # the chapter is reused as it is
+
+    await _run_story(profile, store, FakeQueue())
+
+    assert flagged_days.written[-1] == ("week", WEEK, True)
+    assert [(row["subject"]) for row in store.pending_approvals()] == [WEEK]
+    assert approvals.is_approved(store, approvals.CHAPTER_WEEK, profile.name, later)
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_plan_is_planned_again_even_in_a_started_week(
+    profile, store, monkeypatch
+):
+    """Frozen weeks are never re-planned, but a held plan never got its
+    images, so nothing of it was published and a rejection replaces it."""
+    past_week = (planning_week_start(date.today()) - timedelta(weeks=2)).isoformat()
+    write_chapter(profile, past_week, weeks=1, situation="original situation")
+    calls: list = []
+    _fake_planning_manager(monkeypatch, profile, calls, review="Unsafe for work.")
+    await _run_plan_week(profile, store, FakeQueue(), past_week)
+    (pending,) = store.pending_approvals()
+    approvals.decide(store, pending["id"], approve=False, by="cli")
+    write_chapter(profile, past_week, weeks=1, situation="a changed situation")
+    _fake_planning_manager(monkeypatch, profile, calls, review=None)
+
+    await _run_plan_week(profile, store, FakeQueue(), past_week)
+
+    assert len(calls) == 2
+    kinds = [e["kind"] for e in _events(store, JobType.PLAN)]
+    assert "plan_frozen" not in kinds
+    (pending,) = store.pending_approvals()
+    assert pending["subject"] == f"meta {past_week}"
+
+
+async def _run_plan_week(profile, store, queue, week) -> None:
+    await tasks.run_plan(
+        _plan_job(profile, week=week),
+        store,
+        queue,
+        use_initial_conditions=True,
+        repository=repository_for(profile),
+        run_id="run1",
+    )

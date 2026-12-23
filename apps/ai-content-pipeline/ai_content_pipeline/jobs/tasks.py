@@ -12,6 +12,7 @@ from ai_content_pipeline.config import settings
 from ai_content_pipeline.domain.plans import WeekPlan
 from ai_content_pipeline.domain.story import (
     Arc,
+    Chapter,
     ChapterBrief,
     WeekBrief,
     chapter_boundaries_for_week,
@@ -32,6 +33,7 @@ from ai_content_pipeline.jobs.store import JobEventKind, JobStatus, JobStore, Jo
 from ai_content_pipeline.llm.utils.utils import planning_week_start
 from ai_content_pipeline.planning.planning_manager import (
     PlanningManager,
+    PlanOutcome,
     build_previous_storyline,
 )
 from ai_content_pipeline.planning.story_manager import (
@@ -250,6 +252,12 @@ async def run_plan(
     inputs += previous_storyline
     inputs += week
 
+    # A plan held for the AI reviewer's doubt and then rejected is planned
+    # again, even in a week that has started: being held, it never got its
+    # images, so none of it was published.
+    plan_slot = approvals.plan_subject(platform, week)
+    rejected = approvals.is_rejected(store, approvals.PLAN, profile.name, plan_slot)
+
     # Frozen weeks: a `plan` already `done` whose Monday has already arrived
     # is never re-planned, even if its hash changed — the week has already
     # started, so rewriting it would contradict what may already be
@@ -257,7 +265,8 @@ async def run_plan(
     # reset a stale-hash DONE job to PENDING and lose this distinction. An
     # unchanged hash is not "frozen", just reused like any other done week.
     frozen = (
-        store.status(job.id) is JobStatus.DONE
+        not rejected
+        and store.status(job.id) is JobStatus.DONE
         and date.fromisoformat(week) <= date.today()
         and store.params_hash(job.id) != _hash(inputs)
     )
@@ -284,7 +293,9 @@ async def run_plan(
         status = store.create(
             job.id, JobType.PLAN, profile.name, platform, _hash(inputs)
         )
-        replanned = status is not JobStatus.DONE
+        replanned = status is not JobStatus.DONE or rejected
+        if rejected:
+            logger.info("Plan {} was rejected; planning it again", job.id)
 
         if not replanned:
             logger.info(
@@ -304,7 +315,10 @@ async def run_plan(
             )
         else:
             try:
-                with _running(store, job.id):
+                with (
+                    _running(store, job.id),
+                    approvals.undone_unless_saved(store) as requests,
+                ):
                     outcomes = await asyncio.to_thread(
                         PlanningManager(
                             template_profiles=[profile],
@@ -313,6 +327,14 @@ async def run_plan(
                             refresh_model_cache=refresh_model_cache,
                             repository=repository,
                             target_week=date.fromisoformat(week),
+                            before_save=_plan_approval_request(
+                                store,
+                                profile,
+                                platform,
+                                forced=rejected,
+                                loop=asyncio.get_running_loop(),
+                                requests=requests,
+                            ),
                         ).plan
                     )
             except Exception as e:
@@ -373,7 +395,142 @@ async def run_plan(
             run_id,
         )
 
+    if not approvals.is_approved(store, approvals.PLAN, profile.name, plan_slot):
+        # No images, so no `schedule` either: nothing of it is published.
+        logger.info("Plan {} waits for approval; its images wait too", job.id)
+        return
+
     await _fan_out_images(profile, platform, week, store, queue, repository, run_id)
+
+
+_REPLANNED_REASON = (
+    "You rejected the previous plan of this week; here is a new one "
+    "(the AI reviewer passed it)."
+)
+_REWRITTEN_REASON = (
+    "You rejected the previous days of this week; here are new ones "
+    "(the AI reviewer passed them)."
+)
+
+
+def _plan_approval_request(
+    store: JobStore,
+    profile: Profile,
+    platform: Platform,
+    forced: bool,
+    loop: asyncio.AbstractEventLoop,
+    requests: list[int],
+) -> Callable[[WeekPlan, PlanOutcome], None]:
+    """Asks for a plan's approval before it is saved when the AI reviewer
+    doubted it or rejected it on every attempt, and always after a human
+    rejected the previous one (`forced`). Asking first means a plan on disk
+    always has its request: if asking fails, nothing is saved. Each request
+    is added to `requests` (`approvals.undone_unless_saved`, which takes it
+    back if the save fails).
+
+    `PlanningManager.plan` runs in a worker thread (`asyncio.to_thread`)
+    and `JobStore`'s SQLite connection belongs to the event loop's thread,
+    so the request runs there while the worker waits for it."""
+
+    async def request(plan: WeekPlan, reason: str) -> int:
+        return approvals.request_plan_approval(
+            store, profile.name, platform, plan, reason
+        )
+
+    def ask(plan: WeekPlan, outcome: PlanOutcome) -> None:
+        reason = outcome.review or (_REPLANNED_REASON if forced else None)
+        if reason is not None:
+            requests.append(
+                asyncio.run_coroutine_threadsafe(request(plan, reason), loop).result()
+            )
+
+    return ask
+
+
+def _days_approval_request(
+    store: JobStore,
+    profile: Profile,
+    requests: list[int],
+    forced_week: str | None = None,
+) -> Callable[[Chapter, ChapterOutcome], None]:
+    """Same as `_plan_approval_request`, for the weeks of chapter days the
+    AI reviewer flagged; `forced_week` was written again after a human
+    rejected its previous days."""
+
+    def ask(chapter: Chapter, outcome: ChapterOutcome) -> None:
+        reviews = dict(outcome.reviews)
+        if forced_week is not None:
+            reviews.setdefault(forced_week, _REWRITTEN_REASON)
+        for week, reason in reviews.items():
+            requests.append(
+                approvals.request_chapter_week_approval(
+                    store, profile.name, week, chapter.week_slice(week), reason
+                )
+            )
+
+    return ask
+
+
+def _weeks_written_after(
+    repository: ProfileRepository, profile: Profile, week: str
+) -> list[str]:
+    chapter = repository.get_chapter_covering(profile, week)
+    if chapter is None:
+        return []
+    start = date.fromisoformat(chapter.start_week)
+    written = (
+        (start + timedelta(weeks=i)).isoformat() for i in range(chapter.written_weeks)
+    )
+    return [later for later in written if later > week]
+
+
+def _gate_week_days(
+    manager: StoryManager,
+    store: JobStore,
+    repository: ProfileRepository,
+    profile: Profile,
+    week: str,
+    job_id: str,
+    run_id: str,
+) -> None:
+    """Holds what builds on `week`'s days (its plans, the next week's days)
+    while a human has not approved days the AI reviewer flagged. Rejected
+    days are written again (`chapter_done` with `stage: week` and
+    `rewritten: true`) and asked about again. Weeks written after them
+    (a chapter written whole, with the story gate off) are dropped with
+    them, and their requests withdrawn: they continued the rejected days."""
+    if approvals.is_rejected(store, approvals.CHAPTER_WEEK, profile.name, week):
+        arc = repository.get_arc_covering(profile, week)
+        if arc is None:
+            raise RuntimeError(f"No arc covers week {week}, whose days were rejected")
+        logger.info(
+            "Days of {} {} were rejected; writing them again", profile.name, week
+        )
+        dropped = _weeks_written_after(repository, profile, week)
+        with approvals.undone_unless_saved(store) as requests:
+            chapter, outcome = manager.write_chapter_week(
+                arc,
+                week,
+                before_save=_days_approval_request(
+                    store, profile, requests, forced_week=week
+                ),
+                rewrite=True,
+            )
+        for later in dropped:
+            approvals.withdraw(store, approvals.CHAPTER_WEEK, profile.name, later)
+        store.record_event(
+            run_id,
+            job_id,
+            JobType.STORY,
+            profile.name,
+            None,
+            week,
+            JobEventKind.CHAPTER_DONE,
+            detail=_story_detail(chapter.start_week, outcome)
+            | {"stage": "week", "week": week, "rewritten": True},
+        )
+    if not approvals.is_approved(store, approvals.CHAPTER_WEEK, profile.name, week):
+        raise StoryWaiting(f"days of {profile.name} {week} wait for approval")
 
 
 async def run_story(
@@ -473,9 +630,12 @@ async def run_story(
 
             # A chapter that has W's days is reused as it is, even if only its
             # first weeks are written, so the later weeks keep their gate.
-            chapter, chapter_generated, chapter_outcome = manager.ensure_chapter(
-                arc, week
-            )
+            with approvals.undone_unless_saved(store) as requests:
+                chapter, chapter_generated, chapter_outcome = manager.ensure_chapter(
+                    arc,
+                    week,
+                    before_save=_days_approval_request(store, profile, requests),
+                )
             if not wrote_weeks:
                 store.record_event(
                     run_id,
@@ -489,6 +649,7 @@ async def run_story(
                     else JobEventKind.CHAPTER_REUSED,
                     detail=_story_detail(chapter.start_week, chapter_outcome),
                 )
+            _gate_week_days(manager, store, repository, profile, week, job.id, run_id)
     except StoryWaiting as e:
         logger.info("{} not planned yet: {}", job.id, e)
         return
@@ -624,8 +785,16 @@ def _write_weeks_through(
                 f"Week {next_week} was written, but the chapter covering week "
                 f"{week} still has no days for week {next_week}"
             )
+        # Each week continues the one before: flagged days hold the next.
+        previous = (date.fromisoformat(next_week) - timedelta(weeks=1)).isoformat()
+        _gate_week_days(manager, store, repository, profile, previous, job_id, run_id)
         _gate_week_brief(manager, store, profile, arc, next_week, job_id, run_id)
-        chapter, outcome = manager.write_chapter_week(arc, next_week)
+        with approvals.undone_unless_saved(store) as requests:
+            chapter, outcome = manager.write_chapter_week(
+                arc,
+                next_week,
+                before_save=_days_approval_request(store, profile, requests),
+            )
         store.record_event(
             run_id,
             job_id,

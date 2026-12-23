@@ -11,6 +11,14 @@ needs a new approval, and approving a held arc or brief approves whatever
 its file says by then. One nobody was asked about (written by hand, by `arc
 plan`/`chapter plan`, or before the gate existed) counts as approved. `STORY_APPROVAL_REQUIRED=false`
 turns the gate off: nothing is asked and nothing is held.
+
+Generated days and plans are held the same way, but only when the AI
+reviewer (`llm/review.py`) doubted them or rejected them on every attempt:
+a week of chapter days (`CHAPTER_WEEK`) holds that week's plans and the next
+week's days, a plan (`PLAN`) holds its images and so its posts. Those holds
+do not depend on `STORY_APPROVAL_REQUIRED` (`TEXT_REVIEW_ENABLED=false`
+turns the review, and so them, off): a Meta plan the reviewer found unsafe
+for work must never be published without a human seeing it.
 """
 
 from collections.abc import Callable, Iterator
@@ -22,19 +30,34 @@ from typing import Any
 from loguru import logger
 
 from ai_content_pipeline.config import settings
-from ai_content_pipeline.domain.story import Arc, ChapterBrief, WeekBrief
+from ai_content_pipeline.domain.plans import WeekPlan
+from ai_content_pipeline.domain.story import Arc, ChapterBrief, ChapterDay, WeekBrief
+from ai_content_pipeline.domain.types import Platform
 from ai_content_pipeline.jobs.store import JobStore
 
 ARC = "arc"
 CHAPTER_BRIEF = "chapter_brief"
 WEEK_BRIEF = "week_brief"
-_LABELS = {ARC: "arc", CHAPTER_BRIEF: "chapter brief", WEEK_BRIEF: "week brief"}
+CHAPTER_WEEK = "chapter_week"
+PLAN = "plan"
+_LABELS = {
+    ARC: "arc",
+    CHAPTER_BRIEF: "chapter brief",
+    WEEK_BRIEF: "week brief",
+    CHAPTER_WEEK: "chapter days",
+    PLAN: "plan",
+}
 # What an approval lets the next run write.
 _UNLOCKS = {
     ARC: "its chapters and plans",
     CHAPTER_BRIEF: "its week briefs, days and plans",
     WEEK_BRIEF: "its days and plans",
+    CHAPTER_WEEK: "its plans and the next week's days",
+    PLAN: "its images (its posts then go out on schedule)",
 }
+# Kinds held only when the AI reviewer flagged them, whatever
+# `STORY_APPROVAL_REQUIRED` says.
+_REVIEWED_KINDS = frozenset({CHAPTER_WEEK, PLAN})
 CALLBACK_PREFIX = "approval"
 # Telegram rejects messages over 4096 characters. Each field is clipped, and
 # `_fit` cuts the body when many fields still add up to more, never the
@@ -50,11 +73,28 @@ _ANSWER_HINT = (
 )
 
 
+# Plans are local files, not on Drive, and chapter days live in the
+# chapter's file.
+_HINTS = {
+    CHAPTER_WEEK: (
+        "Approve them to write their week's plans and the next week's days, "
+        "or reject them to get new days. To change them yourself, edit the "
+        "chapter on Drive, then approve them."
+    ),
+    PLAN: (
+        "Approve it to generate its images (its posts then go out on "
+        "schedule), or reject it to get a new plan."
+    ),
+}
+
+
 class ApprovalStatus(str, Enum):
     PENDING = "pending"
     APPROVED = "approved"
     REJECTED = "rejected"
-    # A newer request for the same slot superseded it before an answer.
+    # A newer request for the same slot superseded it before an answer, or
+    # what it was about was discarded; as the latest status of a slot it
+    # counts as nobody asked.
     REPLACED = "replaced"
 
 
@@ -69,13 +109,28 @@ class Decision:
 
 def _status(store: JobStore, kind: str, profile: str, subject: str) -> str | None:
     row = store.latest_approval(kind, profile, subject)
-    return None if row is None else row["status"]
+    if row is None or row["status"] == ApprovalStatus.REPLACED.value:
+        return None
+    return row["status"]
+
+
+def withdraw(store: JobStore, kind: str, profile: str, subject: str) -> None:
+    """Stops asking about a slot whose content was discarded: a request
+    still waiting or rejected counts as never made, and its notice is not
+    sent if it was not yet."""
+    approval_id = store.withdraw_approval(kind, profile, subject)
+    if approval_id is not None:
+        store.drop_unsent_notice(_notice_key(approval_id))
+        logger.info(
+            "Approval #{} withdrawn: what it asked about was discarded", approval_id
+        )
 
 
 def is_approved(store: JobStore, kind: str, profile: str, subject: str) -> bool:
     """True when the gate is off, nobody was asked, or the latest answer
-    was an approval."""
-    if not settings.story_approval_required:
+    was an approval. Days and plans the AI reviewer flagged are held even
+    with the gate off."""
+    if not settings.story_approval_required and kind not in _REVIEWED_KINDS:
         return True
     return _status(store, kind, profile, subject) in (
         None,
@@ -86,10 +141,9 @@ def is_approved(store: JobStore, kind: str, profile: str, subject: str) -> bool:
 def is_rejected(store: JobStore, kind: str, profile: str, subject: str) -> bool:
     """True when the latest answer was a rejection: the story step then
     generates a new one in its place and asks again."""
-    return (
-        settings.story_approval_required
-        and _status(store, kind, profile, subject) == ApprovalStatus.REJECTED.value
-    )
+    return (settings.story_approval_required or kind in _REVIEWED_KINDS) and _status(
+        store, kind, profile, subject
+    ) == ApprovalStatus.REJECTED.value
 
 
 def _clip(text: str, limit: int) -> str:
@@ -100,7 +154,7 @@ def _clip(text: str, limit: int) -> str:
 def _fit(body: list[str], kind: str) -> str:
     """`body` and the answer hint for `kind`, with the body cut so the whole
     message fits in one Telegram message."""
-    hint = _ANSWER_HINT.format(unlocks=_UNLOCKS[kind])
+    hint = _HINTS.get(kind) or _ANSWER_HINT.format(unlocks=_UNLOCKS[kind])
     text = "\n".join(body)
     room = _MAX_CHARS - len(hint) - 2
     if len(text) > room:
@@ -168,6 +222,57 @@ def week_brief_approval_text(profile: str, brief: WeekBrief, approval_id: int) -
         ],
         WEEK_BRIEF,
     )
+
+
+def plan_subject(platform: Platform, week: str) -> str:
+    """The slot of one platform's plan for one week."""
+    return f"{platform.value} {week}"
+
+
+def _reviewed_intro(what: str, approval_id: int, reason: str) -> list[str]:
+    return [
+        f"{what} waits for your approval (#{approval_id}). The AI reviewer "
+        "did not pass it:",
+        _clip(reason, _FIELD_CHARS),
+        "",
+    ]
+
+
+def chapter_week_approval_text(
+    profile: str,
+    week: str,
+    days: list[ChapterDay],
+    reason: str,
+    approval_id: int,
+) -> str:
+    return _fit(
+        _reviewed_intro(
+            f"Chapter days for {profile}, week {week},", approval_id, reason
+        )
+        + [f"{day.date}: {_clip(day.situation, _WEEK_CHARS)}" for day in days],
+        CHAPTER_WEEK,
+    )
+
+
+def plan_approval_text(
+    profile: str,
+    platform: Platform,
+    plan: WeekPlan,
+    reason: str,
+    approval_id: int,
+) -> str:
+    lines = _reviewed_intro(
+        f"The {platform.value} plan for {profile}, week {plan.week},",
+        approval_id,
+        reason,
+    )
+    for day in plan.days:
+        for post in day.posts:
+            lines.append(
+                f"Day {day.day}: {_clip(post.title, _FIELD_CHARS)}: "
+                f"{_clip(post.caption, _WEEK_CHARS)}"
+            )
+    return _fit(lines, PLAN)
 
 
 def _buttons(approval_id: int) -> dict[str, Any]:
@@ -258,6 +363,42 @@ def request_week_brief_approval(store: JobStore, profile: str, brief: WeekBrief)
         profile,
         brief.week,
         lambda approval_id: week_brief_approval_text(profile, brief, approval_id),
+    )
+
+
+def request_chapter_week_approval(
+    store: JobStore,
+    profile: str,
+    week: str,
+    days: list[ChapterDay],
+    reason: str,
+) -> int:
+    return _request(
+        store,
+        CHAPTER_WEEK,
+        profile,
+        week,
+        lambda approval_id: chapter_week_approval_text(
+            profile, week, days, reason, approval_id
+        ),
+    )
+
+
+def request_plan_approval(
+    store: JobStore,
+    profile: str,
+    platform: Platform,
+    plan: WeekPlan,
+    reason: str,
+) -> int:
+    return _request(
+        store,
+        PLAN,
+        profile,
+        plan_subject(platform, plan.week),
+        lambda approval_id: plan_approval_text(
+            profile, platform, plan, reason, approval_id
+        ),
     )
 
 

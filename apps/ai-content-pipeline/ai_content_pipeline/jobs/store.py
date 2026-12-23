@@ -550,6 +550,21 @@ class JobStore:
         assert cursor.lastrowid is not None
         return cursor.lastrowid
 
+    def withdraw_approval(self, kind: str, profile: str, subject: str) -> int | None:
+        """Marks the latest request for one slot 'replaced' when it still
+        waits or was rejected, because what it was about no longer exists:
+        nobody is asked about it anymore. An approved one is left as it is.
+        Returns the id it withdrew, if any."""
+        row = self.latest_approval(kind, profile, subject)
+        if row is None or row["status"] not in ("pending", "rejected"):
+            return None
+        self._conn.execute(
+            "UPDATE approvals SET status = 'replaced', decided_at = ? WHERE id = ?",
+            (_now(), row["id"]),
+        )
+        self._conn.commit()
+        return int(row["id"])
+
     def approval(self, approval_id: int) -> dict[str, Any] | None:
         row = self._conn.execute(
             f"SELECT {_APPROVAL_COLUMNS} FROM approvals WHERE id = ?",

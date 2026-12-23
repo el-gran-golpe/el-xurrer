@@ -37,8 +37,9 @@ flowchart TD
     WB -- yes --> WA
     WG -- ok --> WA
     WA{"week brief approved,<br/>or nobody asked?"}
-    WA -- yes --> C2["write M's 7 days<br/>from its week brief"]
-    C2 -- "M before W" --> M
+    WA -- yes --> C2["write M's 7 days<br/>from its week brief<br/>(AI review, see the plan)"]
+    C2 -- ok --> DA{"M's days flagged by the AI reviewer<br/>and not approved yet?<br/>(rejected: written again, asked again)"}
+    DA -- "no, M before W" --> M
     C1 -- yes --> E1{"a day's situation edited<br/>but not its angles?<br/>(week not started)"}
     E1 -- yes --> E2["regenerate those days' angles"]
   end
@@ -46,6 +47,7 @@ flowchart TD
   AP -- no --> HOLD["waiting: story job back to pending<br/>no plan for W, no story W+1<br/>next run tries again"]
   BA -- no --> HOLD
   WA -- no --> HOLD
+  DA -- yes --> HOLD
   WG -- fails --> SF
   B2 -- fails --> SF
   B3 -- fails --> SF
@@ -55,7 +57,7 @@ flowchart TD
   E2 -- fails --> SF
   E1 -- no --> OK["arc + chapter ready"]
   E2 -- ok --> OK
-  C2 -- "M = W" --> OK
+  DA -- "no, M = W" --> OK
 
   OK --> NX{"weeks left?"}
   NX -- yes --> NEXT(["story · W+1"])
@@ -65,7 +67,7 @@ flowchart TD
 
   subgraph PLAN["plan · profile, P, W   (once per P = meta, fanvue)"]
     H["fingerprint = prompts + persona + P notes<br/>+ week W of the chapter: situation + P angle"]
-    H --> D{"plan done?"}
+    H --> D{"plan done and<br/>not rejected?"}
     D -- yes --> HC{"fingerprint changed?"}
     HC -- no --> R["reuse"]
     HC -- yes --> FZ{"W already started?"}
@@ -75,12 +77,17 @@ flowchart TD
     G --> V{"valid?<br/>JSON, days 1-7, ≥1 post/day"}
     V -- "no, attempt < 5" --> X["exclude that model<br/>(5th attempt: DeepSeek only)"] --> G
     V -- "no, attempt 5" --> PF["plan_failed"]
-    V -- yes --> SV["save plan<br/>previous week → history<br/>remove stale images"]
+    V -- yes --> RV{"AI reviewer"}
+    RV -- "fail, attempt < 5" --> FB["ask again with its feedback"] --> G
+    RV -- "pass" --> SV["save plan<br/>previous week → history<br/>remove stale images"]
+    RV -- "doubt, or fail on attempt 5" --> ASK["ask a human for approval"] --> SV
   end
 
-  R --> IMG(["images → schedule"])
-  FR --> IMG
-  SV --> IMG
+  R --> PA
+  FR --> PA
+  SV --> PA{"flagged by the AI reviewer<br/>and not approved yet?"}
+  PA -- no --> IMG(["images → schedule"])
+  PA -- yes --> PH["held: no images, nothing published<br/>(rejected: planned again, asked again)"]
 ```
 
 ## Rules the diagram does not show
@@ -97,6 +104,12 @@ flowchart TD
   reply that model is excluded, and the last attempt goes to the paid
   fallback (DeepSeek). The story step saves each chapter week as soon as it
   is written; elsewhere a chapter saves nothing if any of its calls fails.
+- **AI review.** With `TEXT_REVIEW_ENABLED` on (the default), each chapter
+  week and each plan is checked by a second AI call. A rejection is asked
+  again with the reviewer's feedback (that model is not excluded). What it
+  doubts, or rejects on every attempt, waits for a human approval, even with
+  `STORY_APPROVAL_REQUIRED` off; a rejection there writes it again and asks
+  again.
 - **Isolation.** Platform P's plan only sees the chapter's situation and P's
   own angle, never the arc or the other platform's angle or notes.
 - **What triggers a re-plan.** Only a change in that plan's fingerprint:

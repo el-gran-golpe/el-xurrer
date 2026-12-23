@@ -975,7 +975,11 @@ class StoryManager:
         return self.sync_hand_edits(arc, chapter)
 
     def write_chapter_week(
-        self, arc: Arc, week: str
+        self,
+        arc: Arc,
+        week: str,
+        before_save: Callable[[Chapter, ChapterOutcome], object] | None = None,
+        rewrite: bool = False,
     ) -> tuple[Chapter, ChapterOutcome | None]:
         """
         Writes the days of `week` alone, from its week brief when there is
@@ -983,13 +987,28 @@ class StoryManager:
         chapter a week at a time behind the approval gate. `week` must be the
         chapter's next unwritten week (its first one when there is no
         chapter yet), so the days always stay whole weeks from the start. A
-        week already written is returned as it is, with no outcome.
+        week already written is returned as it is, with no outcome, unless
+        `rewrite`: then its days are written again, and the days of every
+        later week, which continued the ones replaced, are dropped (the next
+        weeks to write again). `before_save` gets the chapter and the outcome
+        right before the chapter is saved.
         """
         brief, _, _ = self.ensure_chapter_brief(arc, week)
         existing = self.repository.get_chapter_covering(self.profile, week)
-        if existing is not None:
-            if existing.has_week(week):
+        if existing is not None and existing.has_week(week):
+            if not rewrite:
                 return existing, None
+            index = (
+                date.fromisoformat(week) - date.fromisoformat(existing.start_week)
+            ).days // DAYS_PER_WEEK
+            existing = (
+                existing.model_copy(
+                    update={"days": existing.days[: index * DAYS_PER_WEEK]}
+                )
+                if index
+                else None
+            )
+        if existing is not None:
             existing = self._partial_chapter(arc, brief, existing)
         written = existing.days if existing is not None else []
         expected = existing.next_week if existing is not None else brief.start_week
@@ -1024,15 +1043,7 @@ class StoryManager:
                 "days": written + [day.stamped() for day in retried.value],
             }
         )
-        self.repository.save_chapter(self.profile, chapter)
-        logger.success(
-            "Chapter for {} {}: week {}/{} written",
-            self.profile.name,
-            brief.start_week,
-            week_index + 1,
-            brief.weeks,
-        )
-        return chapter, ChapterOutcome(
+        outcome = ChapterOutcome(
             profile=self.profile.name,
             start_week=brief.start_week,
             attempt=retried.attempt,
@@ -1042,9 +1053,24 @@ class StoryManager:
             invalid_attempts=retried.invalid_attempts,
             reviews={week: retried.review} if retried.review is not None else {},
         )
+        if before_save is not None:
+            before_save(chapter, outcome)
+        self.repository.save_chapter(self.profile, chapter)
+        logger.success(
+            "Chapter for {} {}: week {}/{} written",
+            self.profile.name,
+            brief.start_week,
+            week_index + 1,
+            brief.weeks,
+        )
+        return chapter, outcome
 
     def ensure_chapter(
-        self, arc: Arc, week: str, force: bool = False
+        self,
+        arc: Arc,
+        week: str,
+        force: bool = False,
+        before_save: Callable[[Chapter, ChapterOutcome], object] | None = None,
     ) -> tuple[Chapter, bool, ChapterOutcome | None]:
         """
         Same reuse-first contract as `ensure_arc`, one level down: a chapter
@@ -1054,7 +1080,8 @@ class StoryManager:
         a time that lacks `week` gets its remaining weeks. Weeks with a week
         brief are written from it. `force=True` regenerates the brief and
         every week, ignoring the week briefs, which may describe the old
-        chapter.
+        chapter. `before_save` gets a chapter it writes right before it is
+        saved.
         """
         existing = None
         if not force:
@@ -1083,6 +1110,8 @@ class StoryManager:
                 + outcome.invalid_attempts,
                 reviews=outcome.reviews,
             )
+        if before_save is not None:
+            before_save(chapter, outcome)
         self.repository.save_chapter(self.profile, chapter)
         logger.success(
             "Chapter for {} generated: {} (+{}w)",

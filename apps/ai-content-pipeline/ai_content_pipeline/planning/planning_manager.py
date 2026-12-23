@@ -142,8 +142,13 @@ class PlanningManager:
         repository: ProfileRepository,
         refresh_model_cache: bool = False,
         target_week: date | None = None,
+        before_save: Callable[[WeekPlan, "PlanOutcome"], object] | None = None,
     ):
         self.template_profiles = template_profiles
+        # Called with each generated plan right before it is saved, so the
+        # jobs DAG can ask for its approval first: if asking fails, nothing
+        # is saved.
+        self.before_save = before_save
         self.platform_name = platform_name
         self.use_initial_conditions = use_initial_conditions
         self.refresh_model_cache = refresh_model_cache
@@ -204,6 +209,8 @@ class PlanningManager:
                 week_start=self.target_week,
             )
             plan, outcome = self._generate_valid_plan(llm, profile, week_key)
+            if self.before_save is not None:
+                self.before_save(plan, outcome)
             self.repository.save_week_plan(profile, self.platform_name, plan)
             logger.success("Planning saved for {}", profile.name)
             outcomes.append(outcome)
