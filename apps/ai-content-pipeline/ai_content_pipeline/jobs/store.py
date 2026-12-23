@@ -526,12 +526,23 @@ class JobStore:
         """Sent photos whose `delete_at` has come and that are not deleted
         yet, oldest first."""
         rows = self._conn.execute(
-            "SELECT id, message_id FROM notices WHERE outcome = 'sent' "
+            "SELECT id, message_id, dedup_key, text, reply_markup, photo_path "
+            "FROM notices WHERE outcome = 'sent' "
             "AND deleted_at IS NULL AND delete_at IS NOT NULL AND delete_at <= ? "
             "AND message_id IS NOT NULL ORDER BY id",
             ((now or datetime.now(timezone.utc)).isoformat(),),
         ).fetchall()
-        return [{"id": row[0], "message_id": row[1]} for row in rows]
+        return [
+            {
+                "id": row[0],
+                "message_id": row[1],
+                "dedup_key": row[2],
+                "text": row[3],
+                "reply_markup": json.loads(row[4]) if row[4] else None,
+                "photo": Path(row[5]),
+            }
+            for row in rows
+        ]
 
     def mark_notice_deleted(self, notice_id: int, error: str | None = None) -> None:
         """The photo is gone from the chat, or Telegram refused to delete it
@@ -640,6 +651,31 @@ class JobStore:
             (kind, profile, subject),
         ).fetchone()
         return _approval_row(row)
+
+    def latest_approvals(
+        self, kind: str, profile: str, subject_prefix: str
+    ) -> list[dict[str, Any]]:
+        """The latest request of every slot of `kind` and `profile` whose
+        subject starts with `subject_prefix`, oldest first."""
+        rows = self._conn.execute(
+            f"SELECT {_APPROVAL_COLUMNS} FROM approvals WHERE id IN ("
+            "SELECT MAX(id) FROM approvals WHERE kind = ? AND profile = ? "
+            "AND substr(subject, 1, ?) = ? GROUP BY subject) ORDER BY id",
+            (kind, profile, len(subject_prefix), subject_prefix),
+        ).fetchall()
+        return [row for row in map(_approval_row, rows) if row is not None]
+
+    def last_rejected_approval_id(
+        self, kind: str, profile: str, subject: str
+    ) -> int | None:
+        """The id of the slot's latest rejected request, even when newer
+        requests followed it: it marks which rejection was already acted on."""
+        row = self._conn.execute(
+            "SELECT MAX(id) FROM approvals WHERE kind = ? AND profile = ? "
+            "AND subject = ? AND status = 'rejected'",
+            (kind, profile, subject),
+        ).fetchone()
+        return None if row is None or row[0] is None else int(row[0])
 
     def decide_approval(self, approval_id: int, status: str, by: str) -> bool:
         """Records the answer of a pending approval; False when it was

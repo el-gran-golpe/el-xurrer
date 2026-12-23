@@ -393,3 +393,100 @@ def test_withdrawing_leaves_an_approved_request_approved():
     approvals.withdraw(store, approvals.CHAPTER_WEEK, "haru", WEEK)
 
     assert store.approval(approval_id)["status"] == "approved"
+
+
+# ---------------- images the AI reviewer flagged ----------------
+
+
+def test_a_flagged_image_is_asked_about_with_its_photo_and_a_caption_that_fits(
+    tmp_path,
+):
+    store = _store()
+    image = tmp_path / WEEK / "day_3" / "run_0.jpeg"
+
+    approval_id = approvals.request_image_approval(
+        store,
+        "haru",
+        Platform.META,
+        WEEK,
+        image,
+        "A woman running at dawn " * 100,
+        "It may show too much skin.",
+    )
+
+    subject = approvals.image_subject(Platform.META, WEEK, image)
+    assert subject == f"meta {WEEK}/day_3/run_0.jpeg"
+    assert not approvals.is_approved(store, approvals.IMAGE, "haru", subject)
+    (notice,) = store.unsent_notices()
+    assert notice["photo"] == image
+    assert len(notice["text"]) <= 1024
+    assert notice["text"].startswith(
+        f"An image of the meta plan for haru, week {WEEK}, day_3, waits for "
+        f"your approval (#{approval_id}). The AI reviewer did not pass it:\n"
+        "It may show too much skin.\n\nDescription: A woman running at dawn"
+    )
+    assert notice["text"].endswith(
+        "Approve it to publish its day as planned, or reject it to get a new image."
+    )
+
+
+def test_rejecting_an_image_deletes_its_photo_and_approving_keeps_it(tmp_path):
+    store = _store()
+    images = [tmp_path / WEEK / "day_1" / f"p_{i}.jpeg" for i in range(2)]
+    ids = [
+        approvals.request_image_approval(
+            store, "haru", Platform.META, WEEK, image, "A run", "Doubtful."
+        )
+        for image in images
+    ]
+    for notice, message_id in zip(store.unsent_notices(), (11, 12)):
+        store.mark_notice_sent(notice["id"], message_id)
+
+    approvals.decide(store, ids[0], approve=False, by="cli")
+    approvals.decide(store, ids[1], approve=True, by="cli")
+
+    assert [n["message_id"] for n in store.notices_to_delete()] == [11]
+
+
+def test_a_new_request_for_the_same_image_deletes_the_photo_it_replaces(tmp_path):
+    store = _store()
+    image = tmp_path / WEEK / "day_1" / "p_0.jpeg"
+    approvals.request_image_approval(
+        store, "haru", Platform.META, WEEK, image, "A run", "Doubtful."
+    )
+    (notice,) = store.unsent_notices()
+    store.mark_notice_sent(notice["id"], 11)
+
+    approvals.request_image_approval(
+        store, "haru", Platform.META, WEEK, image, "A run", "Still doubtful."
+    )
+
+    assert [n["message_id"] for n in store.notices_to_delete()] == [11]
+
+
+def test_a_rejected_image_holds_its_day_until_its_replacement_is_approved(tmp_path):
+    store = _store()
+    week_folder = tmp_path / "2027-03-08"
+    image = week_folder / "day_1" / "pic.jpeg"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"jpeg")
+    first = approvals.request_image_approval(
+        store, "haru", Platform.META, "2027-03-08", image, "A run", "Doubtful."
+    )
+    approvals.decide(store, first, approve=False, by="cli")
+    # The fan-out removes a rejected image before its replacement exists.
+    image.unlink()
+
+    assert approvals.held_image_days(store, "haru", Platform.META, week_folder) == {
+        "day_1"
+    }
+
+    image.write_bytes(b"new jpeg")
+    second = approvals.request_image_approval(
+        store, "haru", Platform.META, "2027-03-08", image, "A run", "Asked again."
+    )
+    assert approvals.held_image_days(store, "haru", Platform.META, week_folder) == {
+        "day_1"
+    }
+    approvals.decide(store, second, approve=True, by="cli")
+    assert approvals.held_image_days(store, "haru", Platform.META, week_folder) == set()

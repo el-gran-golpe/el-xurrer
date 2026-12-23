@@ -228,7 +228,8 @@ class TelegramBot:
     def _delete_photos(self, store: JobStore) -> None:
         """Deletes the sent photos that are due (`JobStore.notices_to_delete`).
         A refusal for good (already deleted, too old) counts as done; any
-        other failure ends the round, like a failed send."""
+        other failure ends the round, like a failed send. A photo whose
+        request still waits is queued again (`approvals.send_again_if_waiting`)."""
         for notice in store.notices_to_delete():
             try:
                 self._api.delete_message(self._chat_id, int(notice["message_id"]))
@@ -239,8 +240,9 @@ class TelegramBot:
                     "Telegram did not delete message {}: {}", notice["message_id"], e
                 )
                 store.mark_notice_deleted(notice["id"], str(e))
-                continue
-            store.mark_notice_deleted(notice["id"])
+            else:
+                store.mark_notice_deleted(notice["id"])
+            approvals.send_again_if_waiting(store, notice)
 
     def _handle(self, store: JobStore, update: dict[str, Any]) -> None:
         callback = update.get("callback_query")

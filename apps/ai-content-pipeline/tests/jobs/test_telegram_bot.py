@@ -10,6 +10,7 @@ import pytest
 
 from ai_content_pipeline.config import settings
 from ai_content_pipeline.domain.story import Arc
+from ai_content_pipeline.domain.types import Platform
 from ai_content_pipeline.integrations.telegram.bot_api import TelegramAPIError
 from ai_content_pipeline.jobs import approvals, notices
 from ai_content_pipeline.jobs.store import JobStore
@@ -562,3 +563,42 @@ def test_a_button_under_a_photo_edits_its_caption(held_arc):
     assert caption.startswith("Arc for haru from 2027-01-04 waits for your approval")
     assert "approved" in caption
     assert api.edits == []
+
+
+def test_a_photo_still_waiting_for_an_answer_is_sent_again_before_it_is_deleted(
+    tmp_path,
+):
+    """Telegram lets a bot delete a message only for 48 hours: a request
+    still waiting by then is sent again, so its buttons stay in the chat."""
+    db = tmp_path / "state.db"
+    store = JobStore(db)
+    images = []
+    for day in ("day_1", "day_2"):
+        image = tmp_path / day / "pic.jpeg"
+        image.parent.mkdir()
+        image.write_bytes(b"jpeg")
+        images.append(image)
+    waiting, answered = (
+        approvals.request_image_approval(
+            store, "haru", Platform.META, "2027-03-08", image, "A run", "Doubtful."
+        )
+        for image in images
+    )
+    store.close()
+    api = FakeAPI()
+    bot = _bot(db, api)
+    bot.run_once()
+    (first, _second) = api.photos
+    store = JobStore(db)
+    approvals.decide(store, answered, approve=True, by="cli")
+    # As if 47 hours had passed for both photos.
+    for approval_id in (waiting, answered):
+        store.delete_sent_photo(f"{approvals.CALLBACK_PREFIX}:{approval_id}")
+    store.close()
+
+    bot.run_once()
+    bot.run_once()
+
+    assert sorted(message for _, message in api.deleted) == [301, 302]
+    assert len(api.photos) == 3
+    assert api.photos[-1] == first

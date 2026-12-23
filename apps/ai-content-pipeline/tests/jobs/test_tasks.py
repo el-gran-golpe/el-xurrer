@@ -24,6 +24,7 @@ from conftest import (
 from ai_content_pipeline.generation.publications_generator import ImageSpec
 from ai_content_pipeline.config import settings
 from ai_content_pipeline.jobs import approvals, tasks
+from ai_content_pipeline.llm.review import ReviewStatus, Verdict
 from ai_content_pipeline.jobs.queue import Job
 from ai_content_pipeline.jobs.store import JobStatus, JobType, PublicationStatus
 from ai_content_pipeline.llm.utils.utils import planning_week_start
@@ -777,16 +778,17 @@ async def test_run_schedule_uploads_that_profile_and_platform(
 
     await tasks.run_schedule(job, store, publisher="publisher-cls", run_id="run1")
 
-    assert seen == [
-        {
-            "template_profiles": [profile],
-            "platform_name": Platform.META,
-            "publisher": "publisher-cls",
-            "weeks": {WEEK},
-            "job_store": store,
-            "wait_for_upload_time": True,
-        }
-    ]
+    (kwargs,) = seen
+    holds = kwargs.pop("holds")
+    assert kwargs == {
+        "template_profiles": [profile],
+        "platform_name": Platform.META,
+        "publisher": "publisher-cls",
+        "weeks": {WEEK},
+        "job_store": store,
+        "wait_for_upload_time": True,
+    }
+    assert not holds(tasks._publications_dir(profile, Platform.META) / WEEK / "day_1")
     assert store.status(job_id) is JobStatus.DONE
 
 
@@ -3007,3 +3009,480 @@ async def _run_plan_week(profile, store, queue, week) -> None:
         repository=repository_for(profile),
         run_id="run1",
     )
+
+
+# ---------------- AI review of generated images ----------------
+
+
+class _FakeImageReviewer:
+    def __init__(self, *verdicts) -> None:
+        self.verdicts = list(verdicts)
+        self.calls: list = []
+
+    def review(self, description, image, checks):
+        """The scripted verdicts in order, then passes."""
+        self.calls.append((description, image, checks))
+        return self.verdicts.pop(0) if self.verdicts else _pass()
+
+
+@pytest.fixture
+def image_reviewer(monkeypatch):
+    def install(*verdicts) -> _FakeImageReviewer:
+        reviewer = _FakeImageReviewer(*verdicts)
+        monkeypatch.setattr(settings, "image_review_enabled", True)
+        monkeypatch.setattr(tasks, "_image_reviewer", lambda platform: reviewer)
+        return reviewer
+
+    return install
+
+
+def _pass():
+    return Verdict(ReviewStatus.PASS, "")
+
+
+def _reviewing(job: Job) -> Path:
+    """Where a reviewed image is generated before it is judged."""
+    return job.payload.output_path.parent / ".reviewing" / job.payload.output_path.name
+
+
+@pytest.mark.asyncio
+async def test_a_meta_image_the_ai_reviewer_passes_is_not_held(
+    profile, store, monkeypatch, image_reviewer
+):
+    reviewer = image_reviewer(_pass())
+    queue = FakeQueue()
+    (job, *_) = await _plan_and_get_image_jobs(profile, store, queue, monkeypatch)
+
+    await tasks.run_generate_image(job, store, queue, FakeBackend(), "run1")
+
+    ((description, image, checks),) = reviewer.calls
+    assert description == job.payload.spec.description
+    assert image == _reviewing(job)
+    assert any("safe for work" in check for check in checks)
+    assert store.pending_approvals() == []
+    (event,) = _events(store, JobType.GENERATE_IMAGE)
+    assert event["detail"] == {"attempt": 1, "review": "pass"}
+
+
+@pytest.mark.asyncio
+async def test_an_image_the_reviewer_fails_is_generated_again_until_it_passes(
+    profile, store, monkeypatch, image_reviewer
+):
+    image_reviewer(Verdict(ReviewStatus.FAIL, "Six fingers."), _pass())
+    queue = FakeQueue()
+    (job, *_) = await _plan_and_get_image_jobs(profile, store, queue, monkeypatch)
+    backend = FakeBackend()
+
+    await tasks.run_generate_image(job, store, queue, backend, "run1")
+
+    assert backend.generated == [_reviewing(job)] * 2
+    assert store.pending_approvals() == []
+    assert store.status(job.id) is JobStatus.DONE
+    details = [e["detail"] for e in _events(store, JobType.GENERATE_IMAGE)]
+    assert details == [
+        {"attempt": 1, "review": "fail", "feedback": "Six fingers."},
+        {"attempt": 2, "review": "pass"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_image_failed_on_every_attempt_is_kept_and_held(
+    profile, store, monkeypatch, image_reviewer
+):
+    monkeypatch.setattr(settings, "image_review_attempts", 2)
+    fail = Verdict(ReviewStatus.FAIL, "Six fingers.")
+    image_reviewer(fail, fail)
+    queue = FakeQueue()
+    (job, *_) = await _plan_and_get_image_jobs(profile, store, queue, monkeypatch)
+    backend = FakeBackend()
+
+    await tasks.run_generate_image(job, store, queue, backend, "run1")
+
+    assert len(backend.generated) == 2
+    assert job.payload.output_path.exists()
+    (pending,) = store.pending_approvals()
+    assert pending["kind"] == "image"
+    assert pending["subject"] == approvals.image_subject(
+        Platform.META, WEEK, job.payload.output_path
+    )
+    (notice,) = store.unsent_notices()
+    assert notice["photo"] == job.payload.output_path
+    assert (
+        "Rejected by the AI reviewer on every attempt: Six fingers." in (notice["text"])
+    )
+    assert store.status(job.id) is JobStatus.DONE
+
+
+@pytest.mark.asyncio
+async def test_a_doubted_image_is_held_without_another_attempt(
+    profile, store, monkeypatch, image_reviewer
+):
+    image_reviewer(Verdict(ReviewStatus.DOUBT, "Maybe too much skin."))
+    queue = FakeQueue()
+    (job, *_) = await _plan_and_get_image_jobs(profile, store, queue, monkeypatch)
+    backend = FakeBackend()
+
+    await tasks.run_generate_image(job, store, queue, backend, "run1")
+
+    assert len(backend.generated) == 1
+    (pending,) = store.pending_approvals()
+    assert pending["kind"] == "image"
+
+
+def test_only_meta_images_are_reviewed_and_only_with_the_review_on(monkeypatch):
+    assert tasks._image_reviewer(Platform.META) is None  # off in tests
+    monkeypatch.setattr(settings, "image_review_enabled", True)
+    assert tasks._image_reviewer(Platform.FANVUE) is None
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_image_is_generated_again_and_asked_about_again(
+    profile, store, monkeypatch, image_reviewer
+):
+    image_reviewer(Verdict(ReviewStatus.DOUBT, "Maybe too much skin."))
+    queue = FakeQueue()
+    (job, *others) = await _plan_and_get_image_jobs(profile, store, queue, monkeypatch)
+    backend = FakeBackend()
+    for image_job in (job, *others):
+        await tasks.run_generate_image(image_job, store, queue, backend, "run1")
+    (pending,) = store.pending_approvals()
+    approvals.decide(store, pending["id"], approve=False, by="cli")
+
+    again = FakeQueue()
+    await tasks.run_plan(
+        _plan_job(profile),
+        store,
+        again,
+        use_initial_conditions=True,
+        repository=repository_for(profile),
+        run_id="run2",
+    )
+
+    assert again.ids(JobType.GENERATE_IMAGE) == [job.id]
+    assert not job.payload.output_path.exists()
+    (removed,) = [
+        e for e in store.events_for_run("run2") if e["kind"] == "image_stale_removed"
+    ]
+    assert removed["detail"]["reason"] == "a human rejected it"
+    await tasks.run_generate_image(job, store, again, backend, "run2")
+    (pending,) = store.pending_approvals()
+    assert "You rejected the previous image" in store.unsent_notices()[-1]["text"]
+
+    # Asked again, the same image is not generated a third time.
+    third = FakeQueue()
+    await tasks.run_plan(
+        _plan_job(profile),
+        store,
+        third,
+        use_initial_conditions=True,
+        repository=repository_for(profile),
+        run_id="run3",
+    )
+    assert third.ids(JobType.GENERATE_IMAGE) == []
+
+
+@pytest.mark.asyncio
+async def test_a_day_with_a_held_image_waits_and_goes_out_once_approved(profile, store):
+    FakeMetaPublisher.captions = []
+    _write_days(profile, Platform.META, WEEK, 2)
+    held = tasks._publications_dir(profile, Platform.META) / WEEK / "day_2" / "pic.jpeg"
+    approval_id = approvals.request_image_approval(
+        store, profile.name, Platform.META, WEEK, held, "A run", "Doubtful."
+    )
+    (notice,) = store.unsent_notices()
+    store.mark_notice_sent(notice["id"], 77)
+    job = _schedule_job(profile)
+    store.create(job.id, JobType.SCHEDULE, profile.name, Platform.META)
+
+    await tasks.run_schedule(
+        job,
+        store,
+        publisher=FakeMetaPublisher,
+        run_id="run1",
+        wait_for_upload_time=False,
+    )
+
+    assert FakeMetaPublisher.captions == ["caption 1"]
+    assert store.status(job.id) is JobStatus.PENDING
+    assert store.notices_to_delete() == []
+
+    approvals.decide(store, approval_id, approve=True, by="cli")
+    await tasks.run_schedule(
+        job,
+        store,
+        publisher=FakeMetaPublisher,
+        run_id="run2",
+        wait_for_upload_time=False,
+    )
+
+    assert FakeMetaPublisher.captions == ["caption 1", "caption 2"]
+    assert store.status(job.id) is JobStatus.DONE
+    assert [n["message_id"] for n in store.notices_to_delete()] == [77]
+
+
+@pytest.mark.asyncio
+async def test_the_week_in_progress_gets_a_rejected_image_again_through_its_plan(
+    profile, store
+):
+    _write_days(profile, Platform.META, THIS_MONDAY, 1)
+    image = (
+        tasks._publications_dir(profile, Platform.META)
+        / THIS_MONDAY
+        / "day_1"
+        / "pic.jpeg"
+    )
+    approval_id = approvals.request_image_approval(
+        store, profile.name, Platform.META, THIS_MONDAY, image, "A run", "Doubtful."
+    )
+    approvals.decide(store, approval_id, approve=False, by="cli")
+    schedule_id = tasks.schedule_job_id(profile, Platform.META, THIS_MONDAY)
+    store.create(schedule_id, JobType.SCHEDULE, profile.name, Platform.META, "plan-a")
+    queue = FakeQueue()
+
+    await tasks.enqueue_current_week_schedules([profile], store, queue, WEDNESDAY)
+
+    assert queue.ids(JobType.PLAN) == [
+        tasks.plan_job_id(profile, Platform.META, THIS_MONDAY)
+    ]
+    # Only the rejected image's day is held: the other due days still go out.
+    assert queue.ids(JobType.SCHEDULE) == [schedule_id]
+
+
+@pytest.mark.asyncio
+async def test_a_reviewer_that_cannot_be_set_up_leaves_the_image_to_a_human(
+    profile, store, monkeypatch
+):
+    """The image is still generated (the GPU may only be on for a while);
+    being unreviewed, it waits for a human instead of going out."""
+    monkeypatch.setattr(settings, "image_review_enabled", True)
+
+    def no_catalog(refresh_model_cache=False):
+        raise ConnectionError("openrouter.ai is down")
+
+    monkeypatch.setattr(tasks, "build_router", no_catalog)
+    queue = FakeQueue()
+    (job, *_) = await _plan_and_get_image_jobs(profile, store, queue, monkeypatch)
+    backend = FakeBackend()
+
+    await tasks.run_generate_image(job, store, queue, backend, "run1")
+
+    assert backend.generated == [_reviewing(job)]
+    assert job.payload.output_path.exists()
+    assert store.status(job.id) is JobStatus.DONE
+    (notice,) = store.unsent_notices()
+    assert "The AI reviewer could not be set up (ConnectionError" in notice["text"]
+
+
+async def _plan_generate_and_reject_the_first_image(
+    profile, store, monkeypatch, week: str = WEEK
+) -> list[Job]:
+    """Plans `week`, generates its images (the reviewer doubts the first one)
+    and rejects that one; returns the image jobs, the rejected one first."""
+    _fake_planning_manager(monkeypatch, profile, [])
+    queue = FakeQueue()
+    await tasks.run_plan(
+        _plan_job(profile, week=week),
+        store,
+        queue,
+        use_initial_conditions=True,
+        repository=repository_for(profile),
+        run_id="run1",
+    )
+    jobs = [job for t, job in queue.enqueued if t == JobType.GENERATE_IMAGE.value]
+    backend = FakeBackend()
+    for job in jobs:
+        await tasks.run_generate_image(job, store, queue, backend, "run1")
+    (pending,) = store.pending_approvals()
+    approvals.decide(store, pending["id"], approve=False, by="cli")
+    return jobs
+
+
+@pytest.mark.asyncio
+async def test_a_replan_that_drops_a_rejected_image_releases_its_day(
+    profile, store, monkeypatch, image_reviewer
+):
+    image_reviewer(Verdict(ReviewStatus.DOUBT, "Maybe too much skin."))
+    (rejected, *_) = await _plan_generate_and_reject_the_first_image(
+        profile, store, monkeypatch
+    )
+    # The fan-out removes the rejected file first ...
+    await tasks.run_plan(
+        _plan_job(profile),
+        store,
+        FakeQueue(),
+        use_initial_conditions=True,
+        repository=repository_for(profile),
+        run_id="run2",
+    )
+    assert not rejected.payload.output_path.exists()
+    week_folder = tasks._publications_dir(profile, Platform.META) / WEEK
+    assert approvals.held_image_days(
+        store, profile.name, Platform.META, week_folder
+    ) == {"day_1"}
+
+    # ... then a re-plan renames day 1's images: nothing of it is held.
+    renamed_day = {**PLANNING_DAYS[0]}
+    renamed_day["posts"] = [{**PLANNING_DAYS[0]["posts"][0], "title": "Sunset"}]
+    _force_replan(profile)
+    monkeypatch.setattr(
+        tasks,
+        "PlanningManager",
+        _planning_manager_writing(profile, [renamed_day, *PLANNING_DAYS[1:]]),
+    )
+    await tasks.run_plan(
+        _plan_job(profile),
+        store,
+        FakeQueue(),
+        use_initial_conditions=True,
+        repository=repository_for(profile),
+        run_id="run3",
+    )
+
+    assert (
+        approvals.held_image_days(store, profile.name, Platform.META, week_folder)
+        == set()
+    )
+    subject = approvals.image_subject(Platform.META, WEEK, rejected.payload.output_path)
+    assert (
+        store.latest_approval(approvals.IMAGE, profile.name, subject)["status"]
+        == "replaced"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_image_of_a_started_week_is_generated_again_by_its_plan(
+    profile, store, monkeypatch, image_reviewer
+):
+    image_reviewer(Verdict(ReviewStatus.DOUBT, "Maybe too much skin."))
+    started = (date.today() - timedelta(days=date.today().weekday())).isoformat()
+    write_chapter(profile, started, weeks=1, situation="original situation")
+    (rejected, *_) = await _plan_generate_and_reject_the_first_image(
+        profile, store, monkeypatch, week=started
+    )
+    again = FakeQueue()
+
+    await tasks.run_plan(
+        _plan_job(profile, week=started),
+        store,
+        again,
+        use_initial_conditions=True,
+        repository=repository_for(profile),
+        run_id="run2",
+    )
+
+    assert again.ids(JobType.GENERATE_IMAGE) == [rejected.id]
+    assert not rejected.payload.output_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_meta_image_stays_out_of_its_day_folder_until_it_is_reviewed(
+    profile, store, monkeypatch, image_reviewer
+):
+    """A schedule running meanwhile, or a crash before the verdict, must
+    never find an unreviewed image where `PostingScheduler` looks."""
+    reviewer = image_reviewer(Verdict(ReviewStatus.FAIL, "Six fingers."), _pass())
+    queue = FakeQueue()
+    (job, *_) = await _plan_and_get_image_jobs(profile, store, queue, monkeypatch)
+    output_path = job.payload.output_path
+    seen: list = []
+    review = reviewer.review
+
+    def watching(description, image, checks):
+        seen.append((image, image.exists(), output_path.exists()))
+        return review(description, image, checks)
+
+    reviewer.review = watching
+
+    await tasks.run_generate_image(job, store, queue, FakeBackend(), "run1")
+
+    assert [(exists, published) for _, exists, published in seen] == [
+        (True, False),
+        (True, False),
+    ]
+    assert all(image != output_path for image, _, _ in seen)
+    assert output_path.read_bytes() == b"jpeg"
+    assert [p for p in output_path.parent.iterdir() if p.is_dir()] == []
+
+
+@pytest.mark.asyncio
+async def test_a_day_held_while_the_schedule_runs_is_not_published(profile, store):
+    """`jobs run` may wait hours between two days: an image asked about
+    meanwhile holds its day even though it was not held when it started."""
+    FakeMetaPublisher.captions = []
+    _write_days(profile, Platform.META, WEEK, 2)
+    later = (
+        tasks._publications_dir(profile, Platform.META) / WEEK / "day_2" / "pic.jpeg"
+    )
+
+    class AskingMetaPublisher(FakeMetaPublisher):
+        async def upload_publication(self, image_paths, caption, upload_time):
+            approvals.request_image_approval(
+                store, profile.name, Platform.META, WEEK, later, "A run", "Doubtful."
+            )
+            return await super().upload_publication(image_paths, caption, upload_time)
+
+    job = _schedule_job(profile)
+    store.create(job.id, JobType.SCHEDULE, profile.name, Platform.META)
+
+    await tasks.run_schedule(
+        job,
+        store,
+        publisher=AskingMetaPublisher,
+        run_id="run1",
+        wait_for_upload_time=False,
+    )
+
+    assert FakeMetaPublisher.captions == ["caption 1"]
+    assert store.status(job.id) is JobStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_image_whose_replacement_failed_keeps_its_plan_enqueued(
+    profile, store
+):
+    """The fan-out removed the rejected file and its new image could not be
+    generated yet (ComfyUI down): the plan still re-enqueues its job."""
+    _write_days(profile, Platform.META, THIS_MONDAY, 1)
+    image = (
+        tasks._publications_dir(profile, Platform.META)
+        / THIS_MONDAY
+        / "day_1"
+        / "pic.jpeg"
+    )
+    approval_id = approvals.request_image_approval(
+        store, profile.name, Platform.META, THIS_MONDAY, image, "A run", "Doubtful."
+    )
+    approvals.decide(store, approval_id, approve=False, by="cli")
+    image.unlink(missing_ok=True)
+    schedule_id = tasks.schedule_job_id(profile, Platform.META, THIS_MONDAY)
+    store.create(schedule_id, JobType.SCHEDULE, profile.name, Platform.META, "plan-a")
+    queue = FakeQueue()
+
+    await tasks.enqueue_current_week_schedules([profile], store, queue, WEDNESDAY)
+
+    assert queue.ids(JobType.PLAN) == [
+        tasks.plan_job_id(profile, Platform.META, THIS_MONDAY)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_image_is_in_place_before_its_photo_can_be_sent(
+    profile, store, monkeypatch, image_reviewer
+):
+    """The Telegram bot runs on its own thread in `jobs serve`: a photo
+    queued before its file is in place would be dropped as missing."""
+    image_reviewer(Verdict(ReviewStatus.DOUBT, "Maybe too much skin."))
+    queue = FakeQueue()
+    (job, *_) = await _plan_and_get_image_jobs(profile, store, queue, monkeypatch)
+    queued: list = []
+    add_notice = store.add_notice
+
+    def watching(text, *args, photo=None, **kwargs):
+        queued.append(photo is not None and photo.exists())
+        return add_notice(text, *args, photo=photo, **kwargs)
+
+    monkeypatch.setattr(store, "add_notice", watching)
+
+    await tasks.run_generate_image(job, store, queue, FakeBackend(), "run1")
+
+    assert queued == [True]

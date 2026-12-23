@@ -117,7 +117,9 @@ _CHAPTER_WEEK_CHECKS = [
 ]
 
 
-def _build_router(refresh_model_cache: bool) -> ModelRouter:
+def build_router(refresh_model_cache: bool = False) -> ModelRouter:
+    """A model router over every configured key (OpenRouter free models,
+    DeepSeek as the paid fallback), its catalogs loaded."""
     router = ModelRouter(
         free_provider_keys={"openrouter": api_keys.extract_openrouter_keys()},
         deepseek_api_key=api_keys.extract_deepseek_key(),
@@ -495,7 +497,7 @@ class StoryManager:
     # ---------------- generation ----------------
 
     def plan_arc(self, start_week: str, weeks: int) -> tuple[Arc, ArcOutcome]:
-        router = _build_router(self.refresh_model_cache)
+        router = build_router(self.refresh_model_cache)
         storyline = _build_arc_context(self.repository, self.profile, start_week)
         llm = BaseLLM(
             prompts=_arc_prompts(),
@@ -536,7 +538,7 @@ class StoryManager:
     ) -> tuple[ChapterBrief, ChapterOutcome]:
         """Generates the brief of the chapter of `weeks` weeks starting
         `start_week`, with its own `generate_with_retries` budget."""
-        router = _build_router(self.refresh_model_cache)
+        router = build_router(self.refresh_model_cache)
         context = _build_chapter_context(self.repository, self.profile, arc, start_week)
         llm = BaseLLM(
             prompts=_chapter_brief_prompts(weeks),
@@ -600,7 +602,7 @@ class StoryManager:
         and `invalid_attempts` reflect the latest/every call respectively,
         and `used_fallback` is true if any call needed the paid fallback.
         """
-        router = _build_router(self.refresh_model_cache)
+        router = build_router(self.refresh_model_cache)
         start_week, weeks = brief.start_week, brief.weeks
         context = _build_chapter_context(self.repository, self.profile, arc, start_week)
 
@@ -889,7 +891,7 @@ class StoryManager:
             prompts=_week_brief_prompts(week_index, brief.weeks),
             previous_storyline=storyline,
             platform_name=_UNUSED_PLATFORM_FOR_ROUTING,
-            model_router=_build_router(self.refresh_model_cache),
+            model_router=build_router(self.refresh_model_cache),
             week_start=date.fromisoformat(week),
         )
 
@@ -1020,7 +1022,7 @@ class StoryManager:
         week_index = len(written) // DAYS_PER_WEEK
         try:
             retried = self._plan_chapter_week(
-                _build_router(self.refresh_model_cache),
+                build_router(self.refresh_model_cache),
                 _build_chapter_context(
                     self.repository, self.profile, arc, brief.start_week
                 ),
@@ -1183,7 +1185,7 @@ class StoryManager:
     def _regenerate_angles(
         self, arc: Arc, chapter: Chapter, stale: list[ChapterDay]
     ) -> dict[str, dict[str, str]]:
-        router = _build_router(self.refresh_model_cache)
+        router = build_router(self.refresh_model_cache)
         context = _build_chapter_context(
             self.repository, self.profile, arc, chapter.start_week
         )

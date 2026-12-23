@@ -616,7 +616,17 @@ def test_a_sent_photo_is_deleted_at_most_47_hours_after_it_was_sent(tmp_path):
 
     assert store.notices_to_delete(now) == []
     due = store.notices_to_delete(now + timedelta(hours=47, minutes=1))
-    assert due == [{"id": photo_id, "message_id": 501}]
+    # With what it takes to send it again while its request waits.
+    assert due == [
+        {
+            "id": photo_id,
+            "message_id": 501,
+            "dedup_key": "photo",
+            "text": "look",
+            "reply_markup": None,
+            "photo": tmp_path / "a.jpeg",
+        }
+    ]
 
     store.mark_notice_deleted(photo_id)
     assert store.notices_to_delete(now + timedelta(hours=47, minutes=1)) == []
@@ -633,4 +643,4 @@ def test_a_sent_photo_can_be_deleted_right_away_and_text_never_is(tmp_path):
     store.delete_sent_photo("photo")
     store.delete_sent_photo("text")
 
-    assert store.notices_to_delete() == [{"id": photo_id, "message_id": 501}]
+    assert [n["id"] for n in store.notices_to_delete()] == [photo_id]
