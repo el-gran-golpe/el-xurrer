@@ -4,6 +4,10 @@ The Telegram side of `jobs serve`: a background thread that sends the
 API (no webhook, no open port). It only ever talks to one chat, the user's
 (`TELEGRAM_CHAT_ID`); messages from any other chat are ignored.
 
+Approval buttons (`jobs/approvals.py`) arrive as callback queries from the
+same chat: the bot records the answer with the reconciler's own command,
+replaces the buttons with the outcome and confirms the tap.
+
 It runs in its own thread with its own jobs DB connection, so a tick that
 blocks the event loop (a long ComfyUI call) never delays a notice or an
 answer, and Telegram being down never slows a tick: the tick only writes
@@ -19,7 +23,7 @@ from typing import Any, Protocol
 from loguru import logger
 
 from ai_content_pipeline.integrations.telegram.bot_api import TelegramAPIError
-from ai_content_pipeline.jobs import notices
+from ai_content_pipeline.jobs import approvals, notices
 from ai_content_pipeline.jobs.store import JobStore
 
 # An unsent notice older than this is dropped instead of sent late.
@@ -28,7 +32,9 @@ _MIN_BACKOFF_SECONDS = 5
 _MAX_BACKOFF_SECONDS = 300
 
 HELP_TEXT = (
-    "Commands:\n/estado - last run, failing jobs and the state of the coming weeks"
+    "Commands:\n"
+    "/estado - last run, failing jobs and the state of the coming weeks\n"
+    "/pendiente - what waits for your approval"
 )
 
 
@@ -49,8 +55,27 @@ class BotAPI(Protocol):
         self, chat_id: int, text: str, reply_markup: dict[str, Any] | None = None
     ) -> dict[str, Any]: ...
 
+    def edit_message_text(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> Any: ...
+
+    def answer_callback_query(self, callback_query_id: str, text: str = "") -> Any: ...
+
 
 Command = Callable[[JobStore], str]
+
+
+def with_answer(text: str, answer: str, limit: int) -> str:
+    """A request's `text` followed by its `answer`, within `limit`: the
+    request is clipped to make room, never the answer."""
+    suffix = f"\n\n{answer}"
+    if len(text) + len(suffix) <= limit:
+        return f"{text}{suffix}".strip()
+    return text[: limit - len(suffix) - 2].rstrip() + " …" + suffix
 
 
 class TelegramBot:
@@ -78,6 +103,7 @@ class TelegramBot:
         self._offset: int | None = None
         self._commands: dict[str, Command] = {
             "/estado": lambda store: notices.status_text(store, self._today()),
+            "/pendiente": approvals.pending_text,
         }
 
     def add_command(self, name: str, handler: Command) -> None:
@@ -132,6 +158,10 @@ class TelegramBot:
             store.mark_notice_sent(notice["id"], (result or {}).get("message_id"))
 
     def _handle(self, store: JobStore, update: dict[str, Any]) -> None:
+        callback = update.get("callback_query")
+        if isinstance(callback, dict):
+            self._handle_button(store, callback)
+            return
         message = update.get("message")
         if not isinstance(message, dict):
             return
@@ -148,6 +178,50 @@ class TelegramBot:
             logger.exception("Telegram command {} failed", command)
             reply = f"{command} failed: {type(e).__name__}"
         self._api.send_message(self._chat_id, notices.fit_message(reply))
+
+    def _handle_button(self, store: JobStore, callback: dict[str, Any]) -> None:
+        """
+        An approval button tap. The answer is recorded first, so it stands
+        even when Telegram then refuses to edit the message (it already
+        shows the outcome: a tap delivered twice) or fails to confirm the
+        tap; a second tap on the same approval changes nothing and says so.
+        """
+        message = callback.get("message") or {}
+        chat_id = (message.get("chat") or {}).get("id")
+        if chat_id != self._chat_id:
+            logger.warning("Ignoring a Telegram button from chat {}", chat_id)
+            return
+        parsed = approvals.parse_callback(str(callback.get("data") or ""))
+        reply = ""
+        if parsed is not None:
+            approval_id, approve = parsed
+            reply = approvals.decide(store, approval_id, approve, by="telegram").message
+            text = with_answer(
+                str(message.get("text") or ""), reply, notices.MAX_MESSAGE_CHARS
+            )
+            self._ignore_refusal(
+                lambda: self._api.edit_message_text(
+                    self._chat_id, int(message["message_id"]), text
+                )
+            )
+        # Confirming only stops the button's spinner: a failure is logged and
+        # never handles the update again, which would replace the outcome
+        # shown on the message with an "already answered".
+        try:
+            self._api.answer_callback_query(str(callback["id"]), reply[:200])
+        except TelegramAPIError as e:
+            logger.warning("Telegram did not take a button confirmation: {}", e)
+
+    @staticmethod
+    def _ignore_refusal(call: Callable[[], Any]) -> None:
+        """Runs one Telegram call, logging a permanent refusal instead of
+        raising it; anything else is raised so the update is tried again."""
+        try:
+            call()
+        except TelegramAPIError as e:
+            if not _is_permanent(e):
+                raise
+            logger.warning("Telegram refused a button answer: {}", e)
 
     def run_forever(self, stop: threading.Event) -> None:
         """Rounds until `stop` is set. A network error or a Telegram error

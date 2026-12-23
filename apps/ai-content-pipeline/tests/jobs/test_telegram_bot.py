@@ -8,7 +8,10 @@ import threading
 
 import pytest
 
+from ai_content_pipeline.config import settings
+from ai_content_pipeline.domain.story import Arc
 from ai_content_pipeline.integrations.telegram.bot_api import TelegramAPIError
+from ai_content_pipeline.jobs import approvals, notices
 from ai_content_pipeline.jobs.store import JobStore
 from ai_content_pipeline.jobs.telegram_bot import HELP_TEXT, TelegramBot
 
@@ -36,6 +39,23 @@ class FakeAPI:
             raise TelegramAPIError("sendMessage", 502, "Bad Gateway")
         self.sent.append((chat_id, text))
         return {"message_id": 100 + len(self.sent)}
+
+    edits: list = []
+    answers: list = []
+    edit_error: TelegramAPIError | None = None
+    answer_error: TelegramAPIError | None = None
+
+    def edit_message_text(self, chat_id, message_id, text, reply_markup=None):
+        if self.edit_error is not None:
+            error, self.edit_error = self.edit_error, None
+            raise error
+        self.edits = [*self.edits, (chat_id, message_id, text, reply_markup)]
+
+    def answer_callback_query(self, callback_query_id, text=""):
+        if self.answer_error is not None:
+            error, self.answer_error = self.answer_error, None
+            raise error
+        self.answers = [*self.answers, (callback_query_id, text)]
 
 
 def _message(update_id, text, chat_id=CHAT):
@@ -258,3 +278,145 @@ def test_a_command_that_fails_answers_with_the_failure_and_moves_on(tmp_path):
 
     assert api.sent == [(CHAT, "/boom failed: RuntimeError")]
     assert api.offsets == [None, 4]
+
+
+# ---------------- approval buttons ----------------
+
+ARC = Arc(
+    start_week="2027-01-04",
+    weeks=12,
+    title="Winter in Kyoto",
+    premise="p",
+    goal="g",
+    conflict="c",
+    starting_point="s",
+    ending_point="e",
+    summary="sum",
+)
+
+
+@pytest.fixture
+def held_arc(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "story_approval_required", True)
+    db = tmp_path / "state.db"
+    store = JobStore(db)
+    approval_id = approvals.request_arc_approval(store, "haru", ARC)
+    store.close()
+    return db, approval_id
+
+
+def _tap(update_id, data, chat_id=CHAT):
+    return {
+        "update_id": update_id,
+        "callback_query": {
+            "id": f"cb{update_id}",
+            "from": {"id": chat_id},
+            "data": data,
+            "message": {
+                "message_id": 7,
+                "chat": {"id": chat_id},
+                "text": "Arc for haru from 2027-01-04 waits for your approval",
+            },
+        },
+    }
+
+
+def test_tapping_approve_approves_the_arc_and_removes_the_buttons(held_arc):
+    db, approval_id = held_arc
+    api = FakeAPI(updates=[_tap(5, f"approval:{approval_id}:approve")])
+
+    _bot(db, api).run_once()
+
+    store = JobStore(db)
+    assert approvals.arc_approved(store, "haru", "2027-01-04")
+    store.close()
+    ((chat, message_id, text, markup),) = api.edits
+    assert (chat, message_id, markup) == (CHAT, 7, None)
+    assert text.startswith("Arc for haru") and "approved" in text.splitlines()[-1]
+    ((callback_id, toast),) = api.answers
+    assert callback_id == "cb5" and toast == text.splitlines()[-1]
+
+
+def test_tapping_reject_rejects_the_arc(held_arc):
+    db, approval_id = held_arc
+    api = FakeAPI(updates=[_tap(5, f"approval:{approval_id}:reject")])
+
+    _bot(db, api).run_once()
+
+    store = JobStore(db)
+    assert approvals.arc_rejected(store, "haru", "2027-01-04")
+    store.close()
+
+
+def test_a_tap_from_another_chat_changes_nothing(held_arc):
+    db, approval_id = held_arc
+    api = FakeAPI(updates=[_tap(5, f"approval:{approval_id}:approve", chat_id=7)])
+
+    _bot(db, api).run_once()
+
+    store = JobStore(db)
+    assert not approvals.arc_approved(store, "haru", "2027-01-04")
+    store.close()
+    assert api.edits == [] and api.answers == []
+
+
+def test_a_tap_whose_message_telegram_cannot_edit_is_still_recorded(held_arc):
+    """Telegram refuses to edit a message it already shows that way (a tap
+    delivered twice): the answer stands and the offset moves on."""
+    db, approval_id = held_arc
+    api = FakeAPI(updates=[_tap(5, f"approval:{approval_id}:approve")])
+    api.edit_error = TelegramAPIError("editMessageText", 400, "message is not modified")
+    bot = _bot(db, api)
+
+    bot.run_once()
+    bot.run_once()
+
+    store = JobStore(db)
+    assert approvals.arc_approved(store, "haru", "2027-01-04")
+    store.close()
+    assert api.offsets[-1] == 6
+    assert len(api.answers) == 1
+
+
+def test_pendiente_lists_what_waits_for_an_answer(held_arc):
+    db, approval_id = held_arc
+    api = FakeAPI(updates=[_message(5, "/pendiente")])
+
+    _bot(db, api).run_once()
+
+    assert api.sent[-1] == (
+        CHAT,
+        f"Waiting for your approval:\n- #{approval_id} arc haru 2027-01-04",
+    )
+
+
+def test_a_tap_whose_confirmation_fails_keeps_its_outcome_on_the_message(held_arc):
+    """Confirming the tap only stops the button's spinner: when it fails,
+    the update is not handled again, so the message keeps the outcome of the
+    tap instead of an 'already approved'."""
+    db, approval_id = held_arc
+    api = FakeAPI(updates=[_tap(5, f"approval:{approval_id}:approve")])
+    api.answer_error = TelegramAPIError("answerCallbackQuery", 502, "Bad Gateway")
+    bot = _bot(db, api)
+
+    bot.run_once()
+    bot.run_once()
+
+    ((_, _, text, _),) = api.edits
+    assert "approved:" in text.splitlines()[-1]
+    assert api.offsets[-1] == 6
+
+
+def test_the_answer_stays_on_a_request_too_long_to_add_it_to(held_arc):
+    """The request is clipped to make room, never the answer."""
+    db, approval_id = held_arc
+    update = _tap(5, f"approval:{approval_id}:approve")
+    update["callback_query"]["message"]["text"] = "x" * notices.MAX_MESSAGE_CHARS
+    api = FakeAPI(updates=[update])
+
+    _bot(db, api).run_once()
+
+    ((_chat, _message_id, text, _markup),) = api.edits
+    assert len(text) <= notices.MAX_MESSAGE_CHARS
+    assert text.startswith("xxx")
+    assert "approved" in text.splitlines()[-1]
