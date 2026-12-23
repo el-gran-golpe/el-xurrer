@@ -10,7 +10,12 @@ from loguru import logger
 
 from ai_content_pipeline.config import settings
 from ai_content_pipeline.domain.plans import WeekPlan
-from ai_content_pipeline.domain.story import Arc, determine_new_arc_start
+from ai_content_pipeline.domain.story import (
+    Arc,
+    ChapterBrief,
+    chapter_boundaries_for_week,
+    determine_new_arc_start,
+)
 from ai_content_pipeline.domain.types import Platform, Profile
 from ai_content_pipeline.generation.publications_generator import (
     DirectoryManager,
@@ -28,7 +33,11 @@ from ai_content_pipeline.planning.planning_manager import (
     PlanningManager,
     build_previous_storyline,
 )
-from ai_content_pipeline.planning.story_manager import StoryManager
+from ai_content_pipeline.planning.story_manager import (
+    ArcOutcome,
+    ChapterOutcome,
+    StoryManager,
+)
 from ai_content_pipeline.profiles.repository import ProfileRepository
 from ai_content_pipeline.publishing.posting_scheduler import (
     PostingScheduler,
@@ -392,7 +401,9 @@ async def run_story(
     tries again; a rejected arc is generated again in the same slot and
     asked again. The request is made before the arc is written, so an arc on
     disk always has one, and taken back when the write fails
-    (`approvals.undone_unless_saved`). The arcs of the next
+    (`approvals.undone_unless_saved`). A missing chapter goes through the
+    same gate as its brief (`_gate_chapter_brief`) before its days are
+    written. The arcs and chapter briefs of the next
     `STORY_APPROVAL_LEAD_WEEKS` weeks are generated and asked ahead, so the
     answer can come before their weeks are due (`_ask_ahead`).
     """
@@ -408,7 +419,9 @@ async def run_story(
                 arc, arc_generated, arc_outcome = manager.ensure_arc(
                     week, before_save=_approval_request(store, profile, requests)
                 )
-            if approvals.arc_rejected(store, profile.name, arc.start_week):
+            if approvals.is_rejected(
+                store, approvals.ARC, profile.name, arc.start_week
+            ):
                 logger.info(
                     "Arc {} {} was rejected; generating a new one",
                     profile.name,
@@ -439,10 +452,17 @@ async def run_story(
                     else {"start_week": arc.start_week}
                 ),
             )
-            if not approvals.arc_approved(store, profile.name, arc.start_week):
+            if not approvals.is_approved(
+                store, approvals.ARC, profile.name, arc.start_week
+            ):
                 raise StoryWaiting(
                     f"arc {profile.name} {arc.start_week} waits for approval"
                 )
+            if (
+                settings.story_approval_required
+                and repository.get_chapter_covering(profile, week) is None
+            ):
+                _gate_chapter_brief(manager, store, profile, arc, week, job.id, run_id)
 
             chapter, chapter_generated, chapter_outcome = manager.ensure_chapter(
                 arc, week
@@ -542,6 +562,84 @@ def _approval_request(
     )
 
 
+def _brief_approval_request(
+    store: JobStore, profile: Profile, requests: list[int]
+) -> Callable[[ChapterBrief], object] | None:
+    """Same as `_approval_request`, for a generated chapter brief."""
+    if not settings.story_approval_required:
+        return None
+    return lambda brief: requests.append(
+        approvals.request_chapter_brief_approval(store, profile.name, brief)
+    )
+
+
+def _gate_chapter_brief(
+    manager: StoryManager,
+    store: JobStore,
+    profile: Profile,
+    arc: Arc,
+    week: str,
+    job_id: str,
+    run_id: str,
+) -> None:
+    """
+    For a week with no chapter yet: ensures the brief of the chapter
+    covering it exists (generating it, or a new one in place of a rejected
+    one, and asking for its approval before it is written) and raises
+    `StoryWaiting` until it is approved. A generated brief is recorded as a
+    `chapter_done` event with `stage: brief`.
+    """
+    with approvals.undone_unless_saved(store) as requests:
+        brief, generated, outcome = manager.ensure_chapter_brief(
+            arc, week, before_save=_brief_approval_request(store, profile, requests)
+        )
+    if approvals.is_rejected(
+        store, approvals.CHAPTER_BRIEF, profile.name, brief.start_week
+    ):
+        logger.info(
+            "Chapter brief {} {} was rejected; generating a new one",
+            profile.name,
+            brief.start_week,
+        )
+        with approvals.undone_unless_saved(store) as requests:
+            brief, generated, outcome = manager.ensure_chapter_brief(
+                arc,
+                week,
+                force=True,
+                before_save=_brief_approval_request(store, profile, requests),
+            )
+    if generated:
+        store.record_event(
+            run_id,
+            job_id,
+            JobType.STORY,
+            profile.name,
+            None,
+            week,
+            JobEventKind.CHAPTER_DONE,
+            detail=_story_detail(brief.start_week, outcome) | {"stage": "brief"},
+        )
+    if not approvals.is_approved(
+        store, approvals.CHAPTER_BRIEF, profile.name, brief.start_week
+    ):
+        raise StoryWaiting(
+            f"chapter brief {profile.name} {brief.start_week} waits for approval"
+        )
+
+
+def _story_detail(
+    start_week: str, outcome: ArcOutcome | ChapterOutcome | None
+) -> dict[str, object]:
+    detail: dict[str, object] = {"start_week": start_week}
+    if outcome is not None:
+        detail |= {
+            "attempt": outcome.attempt,
+            "model": outcome.model,
+            "used_fallback": outcome.used_fallback,
+        }
+    return detail
+
+
 def _failed_within(store: JobStore, job_id: str, retry_after: timedelta | None) -> bool:
     if retry_after is None:
         return False
@@ -561,11 +659,11 @@ def _ask_ahead(
     llm_retry_after: timedelta | None,
 ) -> None:
     """
-    With the approval gate on, makes sure the arc covering each of the
-    `STORY_APPROVAL_LEAD_WEEKS` weeks after `week` exists and was asked
-    about, so its answer can come before that week has to be planned. Goes
-    week by week and stops at the first arc that is not approved yet: a new
-    arc builds on the one before it.
+    With the approval gate on, makes sure the arc and the chapter brief
+    covering each of the `STORY_APPROVAL_LEAD_WEEKS` weeks after `week`
+    exist and were asked about, so their answers can come before that week
+    has to be planned. Goes week by week, arc before brief, and stops at the
+    first one that is not approved yet: each builds on the one before it.
     """
     if not settings.story_approval_required:
         return
@@ -573,6 +671,10 @@ def _ask_ahead(
     for offset in range(1, settings.story_approval_lead_weeks + 1):
         future = (start + timedelta(weeks=offset)).isoformat()
         if not _ask_arc_ahead(
+            manager, store, repository, profile, future, run_id, llm_retry_after
+        ):
+            return
+        if not _ask_chapter_brief_ahead(
             manager, store, repository, profile, future, run_id, llm_retry_after
         ):
             return
@@ -592,7 +694,8 @@ def _ask_arc_ahead(
     when it is missing or rejected (asking for its approval) and returns
     False. Its events are recorded under the `story` job id of that arc's
     first week (no job row), so a failure is notified like any failed story
-    job, once per error until that week's story job writes its chapter.
+    job, once per error until a chapter brief or chapter is recorded for
+    that week.
     Never raises: the week
     being planned does not depend on it. A failure is tried again on a later
     run, not before `llm_retry_after` (`jobs serve`); `jobs run` tries again
@@ -603,16 +706,15 @@ def _ask_arc_ahead(
         existing = repository.get_arc_covering(profile, future)
         if existing is not None:
             slot = existing.start_week
-            if approvals.arc_approved(store, profile.name, slot):
+            if approvals.is_approved(store, approvals.ARC, profile.name, slot):
                 return True
-            if not approvals.arc_rejected(store, profile.name, slot):
+            if not approvals.is_rejected(store, approvals.ARC, profile.name, slot):
                 return False  # still waiting for an answer
         else:
             slot = determine_new_arc_start(
                 repository.get_previous_arc(profile, before=future), future
             )
-        job_id = story_job_id(profile, slot)
-        if _failed_within(store, job_id, llm_retry_after):
+        if _failed_within(store, story_job_id(profile, slot), llm_retry_after):
             return False
         with approvals.undone_unless_saved(store) as requests:
             arc, _generated, outcome = manager.ensure_arc(
@@ -620,43 +722,128 @@ def _ask_arc_ahead(
                 force=existing is not None,
                 before_save=_approval_request(store, profile, requests),
             )
-        store.record_event(
-            run_id,
-            job_id,
-            JobType.STORY,
-            profile.name,
-            None,
+        _record_ahead(
+            store,
+            profile,
             slot,
+            run_id,
             JobEventKind.ARC_DONE,
-            detail={"start_week": arc.start_week, "generated_ahead_for": future}
-            | (
-                {"model": outcome.model, "used_fallback": outcome.used_fallback}
-                if outcome is not None
-                else {}
-            ),
+            _story_detail(arc.start_week, outcome) | {"generated_ahead_for": future},
         )
     except Exception as e:
-        logger.warning(
-            "Could not prepare the arc covering {} for {}: {}: {}",
-            future,
-            profile.name,
-            type(e).__name__,
-            e,
-        )
-        try:
-            store.record_event(
-                run_id,
-                story_job_id(profile, slot),
-                JobType.STORY,
-                profile.name,
-                None,
-                slot,
-                JobEventKind.STORY_FAILED,
-                detail={"error": f"{type(e).__name__}: {e}"},
-            )
-        except Exception:
-            logger.exception("Could not record that failure either")
+        _record_ahead_failure(store, profile, slot, future, run_id, "arc", e)
     return False
+
+
+def _ask_chapter_brief_ahead(
+    manager: StoryManager,
+    store: JobStore,
+    repository: ProfileRepository,
+    profile: Profile,
+    future: str,
+    run_id: str,
+    llm_retry_after: timedelta | None,
+) -> bool:
+    """
+    True when `future` already has a chapter, or the brief of the chapter
+    covering it is approved. Otherwise generates that brief when it is
+    missing or rejected (asking for its approval) and returns False. Same
+    events, failure handling and retry wait as `_ask_arc_ahead`; only runs
+    once the arc covering `future` is approved.
+    """
+    slot = future
+    try:
+        if repository.get_chapter_covering(profile, future) is not None:
+            return True
+        arc = repository.get_arc_covering(profile, future)
+        if arc is None:
+            return False
+        existing = repository.get_chapter_brief_covering(profile, future)
+        if existing is not None:
+            slot = existing.start_week
+            kind = approvals.CHAPTER_BRIEF
+            if approvals.is_approved(store, kind, profile.name, slot):
+                return True
+            if not approvals.is_rejected(store, kind, profile.name, slot):
+                return False  # still waiting for an answer
+        else:
+            config = repository.get_story_config(profile)
+            slot, _weeks = chapter_boundaries_for_week(
+                arc, config.chapter_weeks, future
+            )
+        if _failed_within(store, story_job_id(profile, slot), llm_retry_after):
+            return False
+        with approvals.undone_unless_saved(store) as requests:
+            brief, _generated, outcome = manager.ensure_chapter_brief(
+                arc,
+                future,
+                force=existing is not None,
+                before_save=_brief_approval_request(store, profile, requests),
+            )
+        _record_ahead(
+            store,
+            profile,
+            slot,
+            run_id,
+            JobEventKind.CHAPTER_DONE,
+            _story_detail(brief.start_week, outcome)
+            | {"stage": "brief", "generated_ahead_for": future},
+        )
+    except Exception as e:
+        _record_ahead_failure(store, profile, slot, future, run_id, "chapter brief", e)
+    return False
+
+
+def _record_ahead(
+    store: JobStore,
+    profile: Profile,
+    slot: str,
+    run_id: str,
+    kind: JobEventKind,
+    detail: dict[str, object],
+) -> None:
+    store.record_event(
+        run_id,
+        story_job_id(profile, slot),
+        JobType.STORY,
+        profile.name,
+        None,
+        slot,
+        kind,
+        detail=detail,
+    )
+
+
+def _record_ahead_failure(
+    store: JobStore,
+    profile: Profile,
+    slot: str,
+    future: str,
+    run_id: str,
+    what: str,
+    error: Exception,
+) -> None:
+    """Logs and records (as `story_failed` under the slot's story job id) a
+    failure to prepare something ahead; never raises."""
+    logger.warning(
+        "Could not prepare the {} covering {} for {}: {}: {}",
+        what,
+        future,
+        profile.name,
+        type(error).__name__,
+        error,
+    )
+    try:
+        _record_ahead(
+            store,
+            profile,
+            slot,
+            run_id,
+            JobEventKind.STORY_FAILED,
+            {"error": f"{type(error).__name__}: {error}"},
+        )
+    except Exception:
+        logger.exception("Could not record that failure either")
 
 
 def _planned_images(

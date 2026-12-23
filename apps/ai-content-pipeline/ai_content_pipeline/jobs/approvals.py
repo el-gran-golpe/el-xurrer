@@ -1,19 +1,19 @@
 """
-Human approval of what the pipeline generates. Today only arcs: an arc the
-story step generates is held, with its chapters and plans, until someone
-approves it on Telegram or with `jobs approve`; a rejected arc is generated
-again and asked again. These are the reconciler's commands: Telegram and the
+Human approval of the story the pipeline generates: arcs and chapter briefs.
+An arc or chapter brief the story step generates is held, with everything
+below it, until someone approves it on Telegram or with `jobs approve`; a
+rejected one is generated again and asked again. These are the reconciler's commands: Telegram and the
 CLI only call them, so another front end would just be one more caller.
 
-The state lives in the `approvals` table of the jobs DB, tied to the arc's
-slot (profile and start week), not to its text: a hand edit on Drive never
-needs a new approval, and approving a held arc approves whatever its file
-says by then. An arc nobody was asked about (written by hand, by `arc plan`,
-or before the gate existed) counts as approved. `STORY_APPROVAL_REQUIRED=false`
+The state lives in the `approvals` table of the jobs DB, tied to the slot
+(kind, profile and start week), not to the text: a hand edit on Drive never
+needs a new approval, and approving a held arc or brief approves whatever
+its file says by then. One nobody was asked about (written by hand, by `arc
+plan`/`chapter plan`, or before the gate existed) counts as approved. `STORY_APPROVAL_REQUIRED=false`
 turns the gate off: nothing is asked and nothing is held.
 """
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -22,15 +22,27 @@ from typing import Any
 from loguru import logger
 
 from ai_content_pipeline.config import settings
-from ai_content_pipeline.domain.story import Arc
+from ai_content_pipeline.domain.story import Arc, ChapterBrief
 from ai_content_pipeline.jobs.store import JobStore
 
 ARC = "arc"
+CHAPTER_BRIEF = "chapter_brief"
+_LABELS = {ARC: "arc", CHAPTER_BRIEF: "chapter brief"}
+# What an approval lets the next run write.
+_UNLOCKS = {ARC: "its chapters and plans", CHAPTER_BRIEF: "its days and plans"}
 CALLBACK_PREFIX = "approval"
-# Telegram rejects messages over 4096 characters; the fields of an arc are
-# clipped so the whole request always fits.
+# Telegram rejects messages over 4096 characters. Each field is clipped, and
+# `_fit` cuts the body when many fields still add up to more, never the
+# closing line that says how to answer.
+_MAX_CHARS = 4000
 _FIELD_CHARS = 400
 _SUMMARY_CHARS = 1200
+_WEEK_CHARS = 300
+_CUT = "\n… (cut, read it on Drive)"
+_ANSWER_HINT = (
+    "Approve it to write {unlocks}, or reject it to get a new one. To change "
+    "it yourself, edit it on Drive, then approve it."
+)
 
 
 class ApprovalStatus(str, Enum):
@@ -50,26 +62,28 @@ class Decision:
     message: str
 
 
-def _arc_status(store: JobStore, profile: str, start_week: str) -> str | None:
-    row = store.latest_approval(ARC, profile, start_week)
+def _status(store: JobStore, kind: str, profile: str, subject: str) -> str | None:
+    row = store.latest_approval(kind, profile, subject)
     return None if row is None else row["status"]
 
 
-def arc_approved(store: JobStore, profile: str, start_week: str) -> bool:
+def is_approved(store: JobStore, kind: str, profile: str, subject: str) -> bool:
+    """True when the gate is off, nobody was asked, or the latest answer
+    was an approval."""
     if not settings.story_approval_required:
         return True
-    return _arc_status(store, profile, start_week) in (
+    return _status(store, kind, profile, subject) in (
         None,
         ApprovalStatus.APPROVED.value,
     )
 
 
-def arc_rejected(store: JobStore, profile: str, start_week: str) -> bool:
-    """True when the latest answer about this arc was a rejection: the story
-    step then generates a new one in its place and asks again."""
+def is_rejected(store: JobStore, kind: str, profile: str, subject: str) -> bool:
+    """True when the latest answer was a rejection: the story step then
+    generates a new one in its place and asks again."""
     return (
         settings.story_approval_required
-        and _arc_status(store, profile, start_week) == ApprovalStatus.REJECTED.value
+        and _status(store, kind, profile, subject) == ApprovalStatus.REJECTED.value
     )
 
 
@@ -78,8 +92,19 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+def _fit(body: list[str], kind: str) -> str:
+    """`body` and the answer hint for `kind`, with the body cut so the whole
+    message fits in one Telegram message."""
+    hint = _ANSWER_HINT.format(unlocks=_UNLOCKS[kind])
+    text = "\n".join(body)
+    room = _MAX_CHARS - len(hint) - 2
+    if len(text) > room:
+        text = text[: room - len(_CUT)].rstrip() + _CUT
+    return f"{text}\n\n{hint}"
+
+
 def arc_approval_text(profile: str, arc: Arc, approval_id: int) -> str:
-    return "\n".join(
+    return _fit(
         [
             f"Arc for {profile} from {arc.start_week} ({arc.weeks} weeks) waits "
             f"for your approval (#{approval_id}):",
@@ -92,11 +117,32 @@ def arc_approval_text(profile: str, arc: Arc, approval_id: int) -> str:
             f"To: {_clip(arc.ending_point, _FIELD_CHARS)}",
             "",
             _clip(arc.summary, _SUMMARY_CHARS),
-            "",
-            "Approve it to write its chapters and plans, or reject it to get a "
-            "new one. To change it yourself, edit it on Drive, then approve it.",
-        ]
+        ],
+        ARC,
     )
+
+
+def chapter_brief_approval_text(
+    profile: str, brief: ChapterBrief, approval_id: int
+) -> str:
+    lines = [
+        f"Chapter brief for {profile} from {brief.start_week} ({brief.weeks} "
+        f"weeks) waits for your approval (#{approval_id}):",
+        "",
+        _clip(brief.title, _FIELD_CHARS),
+        f"Goal: {_clip(brief.goal, _FIELD_CHARS)}",
+        f"Conflict: {_clip(brief.conflict, _FIELD_CHARS)}",
+        f"From: {_clip(brief.starting_point, _FIELD_CHARS)}",
+        f"To: {_clip(brief.ending_point, _FIELD_CHARS)}",
+        f"Part of the arc: {_clip(brief.arc_part, _FIELD_CHARS)}",
+        "",
+        _clip(brief.summary, _FIELD_CHARS),
+    ]
+    lines += [
+        f"Week {i + 1}: {_clip(summary, _WEEK_CHARS)}"
+        for i, summary in enumerate(brief.week_summaries)
+    ]
+    return _fit(lines, CHAPTER_BRIEF)
 
 
 def _buttons(approval_id: int) -> dict[str, Any]:
@@ -121,30 +167,36 @@ def _notice_key(approval_id: int) -> str:
     return f"{CALLBACK_PREFIX}:{approval_id}"
 
 
-def request_arc_approval(store: JobStore, profile: str, arc: Arc) -> int:
-    """Holds `arc` until it is answered and asks for the answer on Telegram
-    (a notice with Approve/Reject buttons, which never expires unsent). A
-    request still waiting for the same arc is replaced, and its notice is
-    not sent if it was not yet."""
+def _request(
+    store: JobStore,
+    kind: str,
+    profile: str,
+    subject: str,
+    text_for: Callable[[int], str],
+) -> int:
+    """Holds one slot until it is answered and asks for the answer on
+    Telegram (a notice with Approve/Reject buttons, which never expires
+    unsent). A request still waiting for the same slot is replaced, and its
+    notice is not sent if it was not yet."""
     replaced = [
         row["id"]
         for row in store.pending_approvals()
-        if (row["kind"], row["profile"], row["subject"])
-        == (ARC, profile, arc.start_week)
+        if (row["kind"], row["profile"], row["subject"]) == (kind, profile, subject)
     ]
-    approval_id = store.add_approval(ARC, profile, arc.start_week)
+    approval_id = store.add_approval(kind, profile, subject)
     for old_id in replaced:
         store.drop_unsent_notice(_notice_key(old_id))
     store.add_notice(
-        arc_approval_text(profile, arc, approval_id),
+        text_for(approval_id),
         dedup_key=_notice_key(approval_id),
         reply_markup=_buttons(approval_id),
     )
     logger.warning(
-        "Arc {} {} waits for approval #{}: answer it on Telegram or with "
+        "{} {} {} waits for approval #{}: answer it on Telegram or with "
         "`jobs approve {}` / `jobs reject {}`",
+        _LABELS.get(kind, kind).capitalize(),
         profile,
-        arc.start_week,
+        subject,
         approval_id,
         approval_id,
         approval_id,
@@ -152,12 +204,34 @@ def request_arc_approval(store: JobStore, profile: str, arc: Arc) -> int:
     return approval_id
 
 
+def request_arc_approval(store: JobStore, profile: str, arc: Arc) -> int:
+    return _request(
+        store,
+        ARC,
+        profile,
+        arc.start_week,
+        lambda approval_id: arc_approval_text(profile, arc, approval_id),
+    )
+
+
+def request_chapter_brief_approval(
+    store: JobStore, profile: str, brief: ChapterBrief
+) -> int:
+    return _request(
+        store,
+        CHAPTER_BRIEF,
+        profile,
+        brief.start_week,
+        lambda approval_id: chapter_brief_approval_text(profile, brief, approval_id),
+    )
+
+
 def undo(store: JobStore, approval_id: int, reason: str) -> None:
     """Takes back a request whose content was never saved: records it as
     rejected by `pipeline`, so the slot is generated again and the new
     version asked about, and drops its notice if it was not sent yet.
     Withdrawing it instead (`replaced`) would read as "nobody asked", which
-    approves whatever the slot already holds, e.g. the arc a human rejected."""
+    approves whatever the slot already holds, e.g. the file a human rejected."""
     if not store.decide_approval(
         approval_id, ApprovalStatus.REJECTED.value, "pipeline"
     ):
@@ -192,13 +266,18 @@ def undone_unless_saved(store: JobStore) -> Iterator[list[int]]:
         raise
 
 
+def _label(row: dict[str, Any]) -> str:
+    kind = _LABELS.get(row["kind"], row["kind"])
+    return f"#{row['id']} {kind} {row['profile']} {row['subject']}"
+
+
 def decide(store: JobStore, approval_id: int, approve: bool, by: str) -> Decision:
     """Approves or rejects a pending approval. Answering one that was
     already answered changes nothing and says so."""
     row = store.approval(approval_id)
     if row is None:
         return Decision(False, f"Approval #{approval_id} does not exist.")
-    label = f"#{approval_id} {row['kind']} {row['profile']} {row['subject']}"
+    label = _label(row)
     status = ApprovalStatus.APPROVED if approve else ApprovalStatus.REJECTED
     if not store.decide_approval(approval_id, status.value, by):
         current = store.approval(approval_id) or row
@@ -206,9 +285,8 @@ def decide(store: JobStore, approval_id: int, approve: bool, by: str) -> Decisio
     store.drop_unsent_notice(_notice_key(approval_id))
     logger.info("{} {} ({})", label, status.value, by)
     if approve:
-        return Decision(
-            True, f"{label} approved: the next run writes its chapters and plans."
-        )
+        unlocks = _UNLOCKS.get(row["kind"], "what depends on it")
+        return Decision(True, f"{label} approved: the next run writes {unlocks}.")
     return Decision(
         True, f"{label} rejected: the next run generates a new one and asks again."
     )
@@ -230,6 +308,5 @@ def pending_text(store: JobStore) -> str:
     if not rows:
         return "Nothing waits for your approval."
     return "Waiting for your approval:\n" + "\n".join(
-        f"- #{row['id']} {row['kind']} {row['profile']} {row['subject']}"
-        for row in rows
+        f"- {_label(row)}" for row in rows
     )

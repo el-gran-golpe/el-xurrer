@@ -11,9 +11,11 @@ from ai_content_pipeline.domain.story import Arc
 from ai_content_pipeline.domain.types import Platform, Profile
 from conftest import (
     make_chapter,
+    make_chapter_brief,
     repository_for,
     write_arc,
     write_chapter,
+    write_chapter_brief,
     write_persona,
 )
 from ai_content_pipeline.generation.publications_generator import ImageSpec
@@ -1954,7 +1956,10 @@ class _RecordingStoryManager:
 
 
 @pytest.fixture
-def recording_manager(monkeypatch):
+def recording_manager(monkeypatch, profile):
+    # Chapters cover every week of the arc, so only arcs are asked ahead.
+    write_chapter(profile, _week(4), weeks=4)
+    write_chapter(profile, _week(8), weeks=4)
     _RecordingStoryManager.calls = []
     _RecordingStoryManager.fail_ahead = False
     _RecordingStoryManager.fail_save = False
@@ -2143,7 +2148,7 @@ async def test_a_regenerated_arc_whose_save_fails_keeps_the_rejection(
     assert recording_manager.calls == [(WEEK, False), (WEEK, True)]
     assert recording_manager.saved == []
     assert _undone(store, "arc", profile.name, WEEK)["id"] != first
-    assert approvals.arc_rejected(store, profile.name, WEEK)
+    assert approvals.is_rejected(store, approvals.ARC, profile.name, WEEK)
     assert queue.enqueued == []
 
 
@@ -2158,7 +2163,7 @@ async def test_a_next_arc_whose_save_fails_is_not_left_waiting(
 
     assert recording_manager.calls == [(_week(11), False), (_week(12), False)]
     _undone(store, "arc", profile.name, _week(12))
-    assert approvals.arc_rejected(store, profile.name, _week(12))
+    assert approvals.is_rejected(store, approvals.ARC, profile.name, _week(12))
     assert len(queue.ids(JobType.PLAN)) == len(list(Platform))
 
 
@@ -2218,3 +2223,198 @@ async def test_an_unreadable_next_arc_never_fails_the_week_being_planned(
     assert [e["kind"] for e in _events(store) if e["kind"] == "story_failed"] == [
         "story_failed"
     ]
+
+
+# ---------------- chapter brief approval ----------------
+
+
+class _BriefStoryManager:
+    """Reuses the arc from `WEEK`; writes chapter briefs through the real
+    repository and pretends to write chapters."""
+
+    calls: list[tuple[str, str, bool]] = []
+    fail_briefs = False
+    fail_save = False
+
+    def __init__(self, profile, repository, refresh_model_cache=False):
+        self.profile = profile
+        self.repository = repository
+
+    def ensure_arc(self, week, force=False, before_save=None):
+        return _fake_arc(WEEK), False, None
+
+    def ensure_chapter_brief(self, arc, week, force=False, before_save=None):
+        _BriefStoryManager.calls.append(("brief", week, force))
+        if _BriefStoryManager.fail_briefs:
+            raise RuntimeError("model down")
+        existing = self.repository.get_chapter_brief_covering(self.profile, week)
+        if existing is not None and not force:
+            return existing, False, None
+        start = existing.start_week if existing is not None else week
+        brief = make_chapter_brief(start, weeks=4, arc_start_week=arc.start_week)
+        if before_save is not None:
+            before_save(brief)
+        if _BriefStoryManager.fail_save:
+            raise OSError("No space left on device")
+        self.repository.save_chapter_brief(self.profile, brief, replace=force)
+        return brief, True, _fake_chapter_outcome(self.profile, start)
+
+    def ensure_chapter(self, arc, week, force=False):
+        _BriefStoryManager.calls.append(("chapter", week, force))
+        chapter = make_chapter(week, weeks=4, arc_start_week=arc.start_week)
+        return chapter, True, _fake_chapter_outcome(self.profile, week)
+
+
+@pytest.fixture
+def brief_manager(monkeypatch):
+    _BriefStoryManager.calls = []
+    _BriefStoryManager.fail_briefs = False
+    _BriefStoryManager.fail_save = False
+    monkeypatch.setattr(tasks, "StoryManager", _BriefStoryManager)
+    return _BriefStoryManager
+
+
+@pytest.mark.asyncio
+async def test_a_generated_chapter_brief_holds_its_week_until_it_is_approved(
+    profile, store, gate_on, brief_manager
+):
+    queue = FakeQueue()
+
+    await _story(profile, store, queue, week=_week(4))
+
+    (pending,) = store.pending_approvals()
+    assert (pending["kind"], pending["subject"]) == ("chapter_brief", _week(4))
+    assert brief_manager.calls == [("brief", _week(4), False)]
+    assert queue.enqueued == []
+    assert store.status(tasks.story_job_id(profile, _week(4))) is JobStatus.PENDING
+    brief_events = [e for e in _events(store) if e["kind"] == "chapter_done"]
+    assert [e["detail"]["stage"] for e in brief_events] == ["brief"]
+
+    approvals.decide(store, pending["id"], approve=True, by="cli")
+    await _story(profile, store, queue, week=_week(4))
+
+    assert ("chapter", _week(4), False) in brief_manager.calls
+    assert len(queue.ids(JobType.PLAN)) == len(list(Platform))
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_chapter_brief_is_generated_again_and_asked_again(
+    profile, store, gate_on, brief_manager
+):
+    brief = write_chapter_brief(profile, _week(4), weeks=4)
+    rejected = approvals.request_chapter_brief_approval(store, profile.name, brief)
+    approvals.decide(store, rejected, approve=False, by="telegram")
+    queue = FakeQueue()
+
+    await _story(profile, store, queue, week=_week(4))
+
+    assert brief_manager.calls == [
+        ("brief", _week(4), False),
+        ("brief", _week(4), True),
+    ]
+    (pending,) = store.pending_approvals()
+    assert pending["kind"] == "chapter_brief" and pending["id"] != rejected
+    assert queue.enqueued == []
+
+
+@pytest.mark.asyncio
+async def test_a_regenerated_chapter_brief_whose_save_fails_keeps_the_rejection(
+    profile, store, gate_on, brief_manager
+):
+    """Approving a request whose brief was never saved would let the next
+    run write the days from the rejected brief still on disk."""
+    brief = write_chapter_brief(profile, _week(4), weeks=4)
+    rejected = approvals.request_chapter_brief_approval(store, profile.name, brief)
+    approvals.decide(store, rejected, approve=False, by="telegram")
+    brief_manager.fail_save = True
+    queue = FakeQueue()
+
+    with pytest.raises(OSError):
+        await _story(profile, store, queue, week=_week(4))
+
+    assert _undone(store, "chapter_brief", profile.name, _week(4))["id"] != rejected
+    assert approvals.is_rejected(store, approvals.CHAPTER_BRIEF, profile.name, _week(4))
+    assert ("chapter", _week(4), False) not in brief_manager.calls
+    assert queue.enqueued == []
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_chapter_brief_ahead_whose_save_fails_keeps_the_rejection(
+    profile, store, gate_on, brief_manager
+):
+    brief = write_chapter_brief(profile, _week(4), weeks=4)
+    rejected = approvals.request_chapter_brief_approval(store, profile.name, brief)
+    approvals.decide(store, rejected, approve=False, by="telegram")
+    brief_manager.fail_save = True
+    queue = FakeQueue()
+
+    await _story(profile, store, queue, week=_week(2))
+
+    assert ("brief", _week(4), True) in brief_manager.calls
+    assert _undone(store, "chapter_brief", profile.name, _week(4))["id"] != rejected
+    assert approvals.is_rejected(store, approvals.CHAPTER_BRIEF, profile.name, _week(4))
+    assert len(queue.ids(JobType.PLAN)) == len(list(Platform))
+
+
+@pytest.mark.asyncio
+async def test_the_next_chapter_brief_is_generated_and_asked_ahead(
+    profile, store, gate_on, brief_manager
+):
+    """The autouse chapter covers `WEEK` to `WEEK + 3`: planning `WEEK + 2`
+    asks for the brief of the chapter starting `WEEK + 4` ahead of time."""
+    queue = FakeQueue()
+
+    await _story(profile, store, queue, week=_week(2))
+
+    assert len(queue.ids(JobType.PLAN)) == len(list(Platform))
+    assert ("brief", _week(4), False) in brief_manager.calls
+    (pending,) = store.pending_approvals()
+    assert (pending["kind"], pending["subject"]) == ("chapter_brief", _week(4))
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_chapter_brief_ahead_is_generated_again_and_asked_again(
+    profile, store, gate_on, brief_manager
+):
+    brief = write_chapter_brief(profile, _week(4), weeks=4)
+    rejected = approvals.request_chapter_brief_approval(store, profile.name, brief)
+    approvals.decide(store, rejected, approve=False, by="telegram")
+    queue = FakeQueue()
+
+    await _story(profile, store, queue, week=_week(2))
+
+    assert len(queue.ids(JobType.PLAN)) == len(list(Platform))
+    assert ("brief", _week(4), True) in brief_manager.calls
+    (pending,) = store.pending_approvals()
+    assert pending["kind"] == "chapter_brief" and pending["id"] != rejected
+
+
+@pytest.mark.asyncio
+async def test_a_failed_chapter_brief_ahead_is_notified_and_retried_only_after_the_wait(
+    profile, store, gate_on, brief_manager
+):
+    brief_manager.fail_briefs = True
+    queue = FakeQueue()
+
+    for _ in range(2):
+        await _story(
+            profile, store, queue, week=_week(2), retry_after=timedelta(hours=1)
+        )
+
+    assert len(queue.ids(JobType.PLAN)) == 2 * len(list(Platform))
+    assert brief_manager.calls.count(("brief", _week(4), False)) == 1
+    failures = [e for e in _events(store) if e["kind"] == "story_failed"]
+    assert [e["job_id"] for e in failures] == [tasks.story_job_id(profile, _week(4))]
+    assert store.status(tasks.story_job_id(profile, _week(2))) is JobStatus.DONE
+
+
+@pytest.mark.asyncio
+async def test_with_the_gate_off_a_chapter_is_written_without_a_separate_brief_step(
+    profile, store, brief_manager
+):
+    queue = FakeQueue()
+
+    await _story(profile, store, queue, week=_week(4))
+
+    assert brief_manager.calls == [("chapter", _week(4), False)]
+    assert store.pending_approvals() == []

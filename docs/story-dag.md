@@ -23,12 +23,23 @@ flowchart TD
     AP{"approved, or<br/>nobody asked?"}
     AP -- yes --> C1
     C1{"chapter covering W<br/>on disk?"}
-    C1 -- no --> C2["generate chapter<br/>brief + 1 call per week"]
+    C1 -- no --> B1{"its brief on disk?"}
+    B1 -- no --> B2["generate the brief<br/>(asks for approval)"]
+    B1 -- yes --> BR{"brief rejected?"}
+    BR -- yes --> B3["generate it again, same start<br/>(asks for approval)"]
+    BR -- no --> BA
+    B2 -- ok --> BA
+    B3 -- ok --> BA
+    BA{"brief approved, or<br/>nobody asked?"}
+    BA -- yes --> C2["write the chapter from the brief<br/>1 call per week"]
     C1 -- yes --> E1{"a day's situation edited<br/>but not its angles?<br/>(week not started)"}
     E1 -- yes --> E2["regenerate those days' angles"]
   end
 
   AP -- no --> HOLD["waiting: story job back to pending<br/>no plan for W, no story W+1<br/>next run tries again"]
+  BA -- no --> HOLD
+  B2 -- fails --> SF
+  B3 -- fails --> SF
   A2 -- fails --> SF["story_failed<br/>no plan for W, no story W+1"]
   A3 -- fails --> SF
   C2 -- fails --> SF
@@ -39,7 +50,7 @@ flowchart TD
 
   OK --> NX{"weeks left?"}
   NX -- yes --> NEXT(["story · W+1"])
-  OK --> LA{"an arc of the next<br/>STORY_APPROVAL_LEAD_WEEKS weeks<br/>missing or rejected?"}
+  OK --> LA{"an arc or chapter brief of the next<br/>STORY_APPROVAL_LEAD_WEEKS weeks<br/>missing or rejected?"}
   LA -- yes --> LG["generate it<br/>and ask for its approval"]
   OK --> H
 
@@ -84,11 +95,13 @@ flowchart TD
 - **Sizes.** `story/config.json` holds `arc_weeks` (default 12) and
   `chapter_weeks` (default 4). Chapters tile the arc from its start; the last
   one may be shorter.
-- **Approval.** With `STORY_APPROVAL_REQUIRED` on (the default), an arc the
-  story step generates waits for an answer on Telegram or `jobs approve` /
-  `jobs reject`; an arc nobody was asked about counts as approved. Generating
-  the next arc ahead never blocks week W, and a failure there is retried on a
-  later run.
+- **Approval.** With `STORY_APPROVAL_REQUIRED` on (the default), an arc or
+  chapter brief the story step generates waits for an answer on Telegram or
+  `jobs approve` / `jobs reject`; one nobody was asked about counts as
+  approved, and a week whose chapter already exists needs no brief.
+  Generating the next ones ahead never blocks week W, and a failure there is
+  retried on a later run. Without the gate, the brief is generated together
+  with the chapter.
 - **Outside `jobs run`.** `meta plan`, `fanvue plan` and `all run_all` also
   make sure the arc and chapter exist (and reconcile hand edits) before
   planning, without fingerprints or frozen weeks.

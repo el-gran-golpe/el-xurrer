@@ -375,3 +375,18 @@ def test_render_overview_includes_the_story_column_header():
     table = report.render_overview(rows)
 
     assert "Story" in table
+
+
+def test_build_run_rows_names_a_generated_chapter_brief():
+    rows = report.build_run_rows(
+        [
+            _event(
+                platform=None,
+                kind="chapter_done",
+                detail={"start_week": "2026-09-01", "stage": "brief"},
+                job_id="story:haru:2026-09-01",
+            )
+        ]
+    )
+
+    assert [row.story for row in rows] == ["chapter brief generated"]
