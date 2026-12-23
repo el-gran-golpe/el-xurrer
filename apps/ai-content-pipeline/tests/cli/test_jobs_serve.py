@@ -417,3 +417,106 @@ async def test_a_failed_pass_still_pushes_what_it_wrote(monkeypatch, report_dir)
         await jobs_cli.serve_tick([_profile()], drive)
 
     assert drive.calls == ["before", "after"]
+
+
+# ---------------- stopping and stalls ----------------
+
+
+class _RecordingWatchdog:
+    instances: list["_RecordingWatchdog"] = []
+
+    def __init__(self, timeout, on_stall=None):
+        self.timeout = timeout
+        self.on_stall = on_stall
+        self.beats = 0
+        self.entered = False
+        _RecordingWatchdog.instances.append(self)
+
+    def beat(self):
+        self.beats += 1
+
+    def __enter__(self):
+        self.entered = True
+        return self
+
+    def __exit__(self, *exc):
+        self.entered = False
+
+
+@pytest.mark.asyncio
+async def test_a_tick_runs_under_the_stall_watchdog_and_honours_stop(
+    monkeypatch, report_dir
+):
+    _RecordingWatchdog.instances = []
+    monkeypatch.setattr(jobs_cli, "StallWatchdog", _RecordingWatchdog)
+    monkeypatch.setattr(settings, "serve_stall_minutes", 45)
+    calls = _wire_execute(monkeypatch, [JobEventKind.PLAN_DONE])
+    stop = asyncio.Event()
+
+    await jobs_cli.serve_tick([_profile()], stop=stop)
+
+    (watchdog,) = _RecordingWatchdog.instances
+    assert watchdog.timeout == timedelta(minutes=45)
+    assert watchdog.on_stall is not None
+    assert calls[0]["stop"] is stop
+    calls[0]["on_progress"]()
+    assert watchdog.beats == 1
+
+
+@pytest.mark.asyncio
+async def test_execute_hands_stop_and_progress_to_the_queue(monkeypatch):
+    seen = {}
+
+    class _Queue(Queue):
+        def __init__(self, stop=None, on_progress=None):
+            super().__init__(stop=stop, on_progress=on_progress)
+            seen["stop"], seen["on_progress"] = stop, on_progress
+
+    monkeypatch.setattr(jobs_cli, "Queue", _Queue)
+    monkeypatch.setattr(jobs_cli, "build_backends", lambda *a, **k: {})
+    monkeypatch.setattr(jobs_cli, "meta_auth_failures", lambda profiles: frozenset())
+
+    async def no_story(*args, **kwargs):
+        return None
+
+    async def no_schedules(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(jobs_cli, "seed_story", no_story)
+    monkeypatch.setattr(jobs_cli, "enqueue_current_week_schedules", no_schedules)
+    stop = asyncio.Event()
+
+    def beat():
+        return None
+
+    await jobs_cli._execute(
+        [_profile()], True, False, False, 1, serve=True, stop=stop, on_progress=beat
+    )
+
+    assert seen == {"stop": stop, "on_progress": beat}
+
+
+def test_a_stalled_tick_fails_its_running_jobs_before_the_process_exits(monkeypatch):
+    exits = []
+    monkeypatch.setattr(jobs_cli, "exit_for_restart", lambda idle: exits.append(idle))
+    store = JobStore(_db())
+    run_id = store.start_run({})
+    store.create("plan:haru:meta:2026-12-21", JobType.PLAN, "haru", Platform.META)
+    store.mark_running("plan:haru:meta:2026-12-21")
+    store.close()
+
+    jobs_cli.stall_handler(_db())(timedelta(hours=1))
+
+    store = JobStore(_db())
+    (job,) = store.all_jobs()
+    events = store.events_for_run(run_id)
+    failed_at = store.last_event_at(
+        "plan:haru:meta:2026-12-21", [JobEventKind.PLAN_FAILED]
+    )
+    store.close()
+    assert job["status"] == "failed"
+    assert "no progress for 1:00:00" in job["error"]
+    # The failure time is what holds the LLM retry back after the restart.
+    assert [e["kind"] for e in events] == ["plan_failed"]
+    assert failed_at is not None
+    assert exits == [timedelta(hours=1)]

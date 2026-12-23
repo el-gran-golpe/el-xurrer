@@ -68,10 +68,11 @@ services:
     command: ["jobs", "serve"]
     container_name: el-xurrer-jobs
     restart: unless-stopped
-    # SIGTERM lets the tick in progress finish; this is how long Docker waits
-    # for it (enough for a publish) before killing it. A day killed mid
-    # publish is retried by the next tick.
-    stop_grace_period: 2m
+    # SIGTERM lets the jobs in progress finish (a ComfyUI image, a Fanvue
+    # week upload) and leaves the rest for the next start; this is how long
+    # Docker waits for them before killing the process. A day killed mid
+    # publish is retried by the next tick (at least once).
+    stop_grace_period: 10m
 
   # Shared state for spreading the pipeline over several machines: Postgres
   # for job state and Garage as S3-compatible storage for generated files.

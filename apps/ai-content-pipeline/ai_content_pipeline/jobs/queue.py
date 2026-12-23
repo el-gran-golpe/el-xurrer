@@ -1,10 +1,14 @@
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Protocol
 
 from loguru import logger
 
 Handler = Callable[[list["Job"]], Awaitable[None]]
+
+
+class StopFlag(Protocol):
+    def is_set(self) -> bool: ...
 
 
 @dataclass
@@ -25,9 +29,21 @@ class Queue:
     anything enqueued along the way, is fully drained. This is how fan-out
     (plan -> many generate_image) and fan-in (generate_image -> schedule)
     work: the handler itself calls `enqueue()` for the next step.
+
+    Once `stop` is set, workers finish the jobs already running and drop the
+    rest, so a shutdown waits for one job, not for the whole run: every job
+    keeps its state in the jobs DB, and the next run picks the dropped ones
+    up again. `on_progress` is called whenever a job starts or ends, for a
+    caller that watches for a run that stopped moving.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        stop: StopFlag | None = None,
+        on_progress: Callable[[], None] | None = None,
+    ) -> None:
+        self._stop = stop
+        self._on_progress = on_progress
         self._queues: dict[str, asyncio.Queue[Job]] = {}
         self._handlers: dict[str, Handler] = {}
         self._concurrency: dict[str, int] = {}
@@ -90,8 +106,13 @@ class Queue:
                 except asyncio.QueueEmpty:
                     break
             try:
+                if self._stop is not None and self._stop.is_set():
+                    continue
+                self._progress()
                 await handler(batch)
+                self._progress()
             except Exception:
+                self._progress()
                 logger.exception(
                     "Job handler for '{}' failed for batch {}",
                     job_type,
@@ -103,3 +124,7 @@ class Queue:
                 self._pending -= len(batch)
                 if self._pending == 0:
                     self._idle.set()
+
+    def _progress(self) -> None:
+        if self._on_progress is not None:
+            self._on_progress()

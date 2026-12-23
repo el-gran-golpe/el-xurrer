@@ -261,6 +261,24 @@ class JobStore:
         )
         self._conn.commit()
 
+    def fail_running(self, error: str) -> list[str]:
+        """
+        Marks every `running` job `failed` with `error` and returns their
+        ids. For `jobs serve`'s stall watchdog, right before it ends a process
+        whose jobs stopped moving: the job that hung shows up as failed (and
+        an LLM job waits FAILED_LLM_JOB_RETRY_MINUTES) instead of silently
+        starting over from `running`.
+        """
+        rows = self._conn.execute(
+            "SELECT id FROM jobs WHERE status = ? ORDER BY id", (JobStatus.RUNNING,)
+        ).fetchall()
+        self._conn.execute(
+            "UPDATE jobs SET status = ?, error = ? WHERE status = ?",
+            (JobStatus.FAILED, error, JobStatus.RUNNING),
+        )
+        self._conn.commit()
+        return [row[0] for row in rows]
+
     def init_counter(self, group_key: str, total: int) -> None:
         """Idempotent: only sets the counter the first time a group is seen."""
         self._conn.execute(

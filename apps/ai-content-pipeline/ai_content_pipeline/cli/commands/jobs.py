@@ -2,7 +2,7 @@ import asyncio
 import signal
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import typer
 from loguru import logger
@@ -25,9 +25,15 @@ from ai_content_pipeline.jobs.generation_backend import (
     GenerationBackend,
     LocalComfyBackend,
 )
-from ai_content_pipeline.jobs.queue import Job, Queue
+from ai_content_pipeline.jobs.queue import Job, Queue, StopFlag
 from ai_content_pipeline.jobs.drive_cadence import DriveCadence
-from ai_content_pipeline.jobs.serve import serve_loop, tick_lock
+from ai_content_pipeline.jobs.serve import (
+    StallWatchdog,
+    StopSignal,
+    exit_for_restart,
+    serve_loop,
+    tick_lock,
+)
 from ai_content_pipeline.jobs.store import (
     ROUTINE_EVENT_KINDS,
     JobEventKind,
@@ -294,6 +300,8 @@ async def _execute(
     start_week: date | None = None,
     *,
     serve: bool = False,
+    stop: StopFlag | None = None,
+    on_progress: Callable[[], None] | None = None,
 ) -> tuple[str, list[report.RunRow]]:
     """
     Runs the DAG to completion and returns `(run_id, rows)`: `rows` is this
@@ -308,7 +316,9 @@ async def _execute(
     down and a failing Meta token per profile, re-enqueues the unfinished
     `schedule` jobs of the week in progress, and spaces out retries of
     failed LLM jobs. If the pass itself raises, the run is recorded as
-    `failed` before the error propagates.
+    `failed` before the error propagates. `stop` and `on_progress` go to the
+    `Queue`: once `stop` is set, the jobs in progress finish and the rest
+    wait for the next run.
     """
     db_path = Path(settings.jobs_db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -326,7 +336,7 @@ async def _execute(
             **({"serve": True} if serve else {}),
         }
     )
-    queue = Queue()
+    queue = Queue(stop=stop, on_progress=on_progress)
     try:
         register_handlers(
             queue,
@@ -389,36 +399,106 @@ def _write_report(rows: list[report.RunRow], command: str) -> Path:
     return report_path
 
 
+_FAILURE_KIND = {
+    JobType.STORY.value: JobEventKind.STORY_FAILED,
+    JobType.PLAN.value: JobEventKind.PLAN_FAILED,
+    JobType.GENERATE_IMAGE.value: JobEventKind.IMAGE_FAILED,
+    JobType.SCHEDULE.value: JobEventKind.SCHEDULE_FAILED,
+}
+
+
+def _record_stall_failures(store: JobStore, job_ids: list[str], error: str) -> None:
+    """A failure event per stalled job, in the run that stalled: the retry
+    guard of `jobs serve` reads the failure time from it, so the job that hung
+    waits FAILED_LLM_JOB_RETRY_MINUTES after the restart instead of hanging
+    again right away."""
+    run_id = store.last_run_id()
+    if run_id is None:
+        return
+    for job_id in job_ids:
+        parsed = parse_job_id(job_id)
+        kind = _FAILURE_KIND.get(parsed.type)
+        if kind is None:
+            continue
+        store.record_event(
+            run_id,
+            job_id,
+            JobType(parsed.type),
+            parsed.profile,
+            Platform(parsed.platform) if parsed.platform else None,
+            parsed.week,
+            kind,
+            detail={"error": error},
+        )
+
+
+def stall_handler(db_path: Path) -> Callable[[timedelta], None]:
+    """
+    What `StallWatchdog` does when a tick stops moving: marks the jobs
+    still `running` as `failed` (so the one that hung is visible in `jobs
+    status` and the report, and an LLM job waits for its retry interval
+    instead of hanging again right away), then ends the process for the
+    container to restart it.
+    """
+
+    def on_stall(idle: timedelta) -> None:
+        try:
+            store = JobStore(db_path)
+            try:
+                error = f"no progress for {idle}; jobs serve restarted"
+                failed = store.fail_running(error)
+                _record_stall_failures(store, failed, error)
+            finally:
+                store.close()
+            logger.error("Stalled jobs marked failed: {}", failed)
+        except Exception:
+            logger.exception("Could not mark the stalled jobs failed")
+        exit_for_restart(idle)
+
+    return on_stall
+
+
 async def serve_tick(
-    profiles: list[Profile], drive: DriveCadence | None = None
+    profiles: list[Profile],
+    drive: DriveCadence | None = None,
+    stop: StopFlag | None = None,
 ) -> None:
     """
     One `jobs serve` tick: a `jobs run`-style pass in serve mode (see
     `_execute`) under the jobs DB lock, between `drive`'s periodic pull and
     its push-on-change. Skipped, with one log line, while a manual `jobs
     run` holds the lock. Writes a report file only when the tick recorded
-    something beyond work found already done.
+    something beyond work found already done. Once `stop` is set, the jobs
+    in progress finish and the rest wait for the next start. A tick in
+    which no job starts or ends for SERVE_STALL_MINUTES ends the process
+    (see `StallWatchdog`), so a hung call cannot block the service forever.
     """
     db_path = Path(settings.jobs_db_path)
     with tick_lock(db_path) as acquired:
         if not acquired:
             logger.info("jobs DB is locked by another jobs process; tick skipped")
             return
-        if drive is not None:
-            drive.before_tick()
-        try:
-            run_id, _rows = await _execute(
-                profiles,
-                use_initial_conditions=True,
-                refresh_model_cache=False,
-                skip_schedule=False,
-                weeks=settings.serve_weeks_ahead,
-                serve=True,
-            )
-        finally:
-            # A failed tick may still have written an arc or chapter.
+        with StallWatchdog(
+            timedelta(minutes=settings.serve_stall_minutes),
+            on_stall=stall_handler(db_path),
+        ) as watchdog:
             if drive is not None:
-                drive.after_tick()
+                drive.before_tick()
+            try:
+                run_id, _rows = await _execute(
+                    profiles,
+                    use_initial_conditions=True,
+                    refresh_model_cache=False,
+                    skip_schedule=False,
+                    weeks=settings.serve_weeks_ahead,
+                    serve=True,
+                    stop=stop,
+                    on_progress=watchdog.beat,
+                )
+            finally:
+                # A failed tick may still have written an arc or chapter.
+                if drive is not None:
+                    drive.after_tick()
         store = JobStore(db_path)
         try:
             events = store.events_for_run(run_id)
@@ -545,11 +625,16 @@ def seed_publications_command():
 
 
 async def _serve(profiles: list[Profile], max_ticks: int | None = None) -> None:
-    stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        # Ends the loop after the tick in progress, never in the middle of it.
-        loop.add_signal_handler(sig, stop.set)
+    # Ends the tick in progress once its running jobs finish (the rest wait
+    # in the jobs DB for the next start), then the loop.
+    stop = StopSignal()
+    with stop.on_signals(signal.SIGTERM, signal.SIGINT):
+        await _serve_until_stopped(profiles, stop, max_ticks)
+
+
+async def _serve_until_stopped(
+    profiles: list[Profile], stop: StopSignal, max_ticks: int | None
+) -> None:
     interval = timedelta(minutes=settings.serve_tick_minutes)
     logger.info(
         "jobs serve: one tick every {} for {} profile(s)", interval, len(profiles)
@@ -559,7 +644,9 @@ async def _serve(profiles: list[Profile], max_ticks: int | None = None) -> None:
         RESOURCES_DIR,
         timedelta(minutes=settings.drive_pull_interval_minutes),
     )
-    await serve_loop(lambda: serve_tick(profiles, drive), interval, stop, max_ticks)
+    await serve_loop(
+        lambda: serve_tick(profiles, drive, stop), interval, stop, max_ticks
+    )
     logger.info("jobs serve stopped")
 
 
@@ -573,8 +660,10 @@ def serve() -> None:
     gets the whole week with publishAt). It never sleeps until an upload
     time, waits for ComfyUI or a valid Meta token instead of failing, and
     retries failed LLM jobs at most every FAILED_LLM_JOB_RETRY_MINUTES.
-    A failing tick is logged and the next one runs anyway. SIGTERM/Ctrl+C
-    stop it after the tick in progress.
+    A failing tick is logged and the next one runs anyway; a tick in which
+    no job starts or ends for SERVE_STALL_MINUTES (default 60) exits the
+    process so the container restarts it. SIGTERM/Ctrl+C stop it once the
+    jobs in progress finish.
     """
     profiles = resolve_profiles([], None)
     if not profiles:

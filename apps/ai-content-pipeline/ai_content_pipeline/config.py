@@ -87,6 +87,14 @@ class Settings(BaseSettings):
         ge=0,
         validation_alias="FAILED_LLM_JOB_RETRY_MINUTES",
     )
+    # `jobs serve`: minutes a tick may go without any job starting or ending
+    # before the process exits so the container restarts it, so a call that
+    # never returns cannot block the service. Longer than any single job.
+    serve_stall_minutes: int = Field(
+        default=60,
+        ge=1,
+        validation_alias="SERVE_STALL_MINUTES",
+    )
     # `jobs serve`: minutes between two Google Drive pulls (it also pulls at
     # startup), so a hand edit made on Drive reaches the service within this
     # time. It pushes only after a tick that changed a synced file.
