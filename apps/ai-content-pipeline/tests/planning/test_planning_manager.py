@@ -284,7 +284,7 @@ def test_plan_self_heals_a_missing_arc_and_chapter_then_plans(
         """
         Dispatches on `prompts[0].cache_key` rather than call order, since
         `plan_chapter` now makes several calls (one outline, one per week)
-        instead of one: "arc", "chapter_outline", or "chapter_week_{i}".
+        instead of one: "arc", "chapter_brief", or "chapter_week_{i}".
         """
 
         instances: list["RealStoryFakeBaseLLM"] = []
@@ -310,9 +310,14 @@ def test_plan_self_heals_a_missing_arc_and_chapter_then_plans(
                     "ending_point": "e",
                     "summary": "sum",
                 }
-            if self.cache_key == "chapter_outline":
+            if self.cache_key == "chapter_brief":
                 return {
                     "title": "chapter",
+                    "goal": "g",
+                    "conflict": "c",
+                    "starting_point": "s",
+                    "ending_point": "e",
+                    "arc_part": "p",
                     "summary": "chapter summary",
                     # Default StoryConfig.chapter_weeks is 4.
                     "week_summaries": ["w0", "w1", "w2", "w3"],

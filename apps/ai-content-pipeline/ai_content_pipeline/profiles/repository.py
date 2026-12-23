@@ -9,7 +9,7 @@ from loguru import logger
 from pydantic import ValidationError
 
 from ai_content_pipeline.domain.plans import WeekPlan
-from ai_content_pipeline.domain.story import Arc, Chapter, StoryConfig
+from ai_content_pipeline.domain.story import Arc, Chapter, ChapterBrief, StoryConfig
 from ai_content_pipeline.domain.types import Platform
 from ai_content_pipeline.domain.types import (
     PlatformInfo,
@@ -102,6 +102,20 @@ class ProfileRepository(Protocol):
     ) -> list[Chapter]: ...
 
     def save_chapter(self, profile: Profile, chapter: Chapter) -> None: ...
+
+    def get_chapter_brief_covering(
+        self, profile: Profile, week: str
+    ) -> ChapterBrief | None: ...
+
+    def get_chapter_brief(
+        self, profile: Profile, start_week: str
+    ) -> ChapterBrief | None: ...
+
+    def chapter_brief_file_exists(self, profile: Profile, start_week: str) -> bool: ...
+
+    def save_chapter_brief(
+        self, profile: Profile, brief: ChapterBrief, replace: bool = False
+    ) -> None: ...
 
 
 class FilesystemProfileRepository:
@@ -469,6 +483,9 @@ class FilesystemProfileRepository:
     def _chapters_dir(self, profile: Profile) -> Path:
         return self._story_dir(profile) / "chapters"
 
+    def _chapter_briefs_dir(self, profile: Profile) -> Path:
+        return self._story_dir(profile) / "chapter_briefs"
+
     def get_story_config(self, profile: Profile) -> StoryConfig:
         path = self._story_config_path(profile)
         if not path.is_file():
@@ -546,5 +563,60 @@ class FilesystemProfileRepository:
         path = chapters_dir / f"{chapter.start_week}.json"
         path.write_text(
             json.dumps(chapter.model_dump(), indent=4, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    def get_chapter_brief_covering(
+        self, profile: Profile, week: str
+    ) -> ChapterBrief | None:
+        briefs_dir = self._chapter_briefs_dir(profile)
+        if not briefs_dir.is_dir():
+            return None
+        for path in sorted(briefs_dir.glob("*.json")):
+            brief = self._read_chapter_brief(path)
+            if brief is not None and brief.start_week <= week <= brief.end_week:
+                return brief
+        return None
+
+    @staticmethod
+    def _read_chapter_brief(path: Path) -> ChapterBrief | None:
+        try:
+            return ChapterBrief.model_validate(json.loads(path.read_text("utf-8")))
+        except (json.JSONDecodeError, ValidationError, ValueError) as e:
+            logger.warning("Skipping unreadable chapter brief {}: {}", path, e)
+            return None
+
+    def get_chapter_brief(
+        self, profile: Profile, start_week: str
+    ) -> ChapterBrief | None:
+        """The brief stored for the chapter starting on `start_week`, whatever
+        weeks a hand edit left it covering; None when there is no such file
+        or it does not read back as a brief (`chapter_brief_file_exists`
+        tells the two apart)."""
+        path = self._chapter_briefs_dir(profile) / f"{start_week}.json"
+        return self._read_chapter_brief(path) if path.is_file() else None
+
+    def chapter_brief_file_exists(self, profile: Profile, start_week: str) -> bool:
+        """Whether saving the brief of the chapter starting on `start_week`
+        would find a file in its place."""
+        return (self._chapter_briefs_dir(profile) / f"{start_week}.json").exists()
+
+    def save_chapter_brief(
+        self, profile: Profile, brief: ChapterBrief, replace: bool = False
+    ) -> None:
+        """Writes `brief` to `{start_week}.json`. Without `replace`, refuses
+        to overwrite a file already there: briefs are edited by hand, and a
+        file that did not read back as the brief covering that week (an
+        edit that no longer validates) would otherwise be lost silently."""
+        briefs_dir = self._chapter_briefs_dir(profile)
+        briefs_dir.mkdir(parents=True, exist_ok=True)
+        path = briefs_dir / f"{brief.start_week}.json"
+        if path.exists() and not replace:
+            raise FileExistsError(
+                f"Not overwriting {path}: it is not a readable chapter brief "
+                "for that week. Fix it or delete it."
+            )
+        path.write_text(
+            json.dumps(brief.model_dump(), indent=4, ensure_ascii=False),
             encoding="utf-8",
         )

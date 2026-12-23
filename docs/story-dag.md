@@ -23,7 +23,7 @@ flowchart TD
     AP{"approved, or<br/>nobody asked?"}
     AP -- yes --> C1
     C1{"chapter covering W<br/>on disk?"}
-    C1 -- no --> C2["generate chapter<br/>outline + 1 call per week"]
+    C1 -- no --> C2["generate chapter<br/>brief + 1 call per week"]
     C1 -- yes --> E1{"a day's situation edited<br/>but not its angles?<br/>(week not started)"}
     E1 -- yes --> E2["regenerate those days' angles"]
   end
@@ -72,7 +72,7 @@ flowchart TD
   its situation and angles. Editing only a situation regenerates that day's
   angles; editing the angles too keeps yours. Days in a week that already
   started are never touched.
-- **Retries.** The arc, the chapter outline, each chapter week, each angle
+- **Retries.** The arc, the chapter brief, each chapter week, each angle
   refresh and each plan get 5 attempts. After an invalid reply that model is
   excluded, and the last attempt goes to the paid fallback (DeepSeek). If any
   chapter call fails, nothing is saved.

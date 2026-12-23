@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from ai_content_pipeline.domain.story import Arc, Chapter, ChapterDay
+from ai_content_pipeline.domain.story import Arc, Chapter, ChapterBrief, ChapterDay
 from ai_content_pipeline.domain.types import (
     MetaCredentials,
     Platform,
@@ -151,6 +151,34 @@ def make_chapter(
         summary="Test chapter summary",
         days=days,
     )
+
+
+def make_chapter_brief(
+    start_week: str, weeks: int = 1, arc_start_week: str | None = None
+) -> ChapterBrief:
+    """A valid `ChapterBrief` for a chapter of `weeks` weeks from
+    `start_week`."""
+    return ChapterBrief(
+        arc_start_week=arc_start_week or start_week,
+        start_week=start_week,
+        weeks=weeks,
+        title="Test chapter",
+        goal="goal",
+        conflict="conflict",
+        starting_point="start",
+        ending_point="end",
+        arc_part="the first part of the arc",
+        summary="Test chapter summary",
+        week_summaries=[f"week {i} summary" for i in range(weeks)],
+    )
+
+
+def write_chapter_brief(
+    profile: Profile, start_week: str, weeks: int = 1, **kwargs
+) -> ChapterBrief:
+    brief = make_chapter_brief(start_week, weeks, **kwargs)
+    repository_for(profile).save_chapter_brief(profile, brief)
+    return brief
 
 
 def write_chapter(

@@ -56,8 +56,9 @@ class GoogleDriveSync:
     PERSONA_FILENAME = "persona.md"
     STORY_DIRNAME = "story"
     STORY_CONFIG_FILENAME = "config.json"
-    STORY_SUBDIRS = ("arcs", "chapters")
-    # story/arcs and story/chapters file names: the ISO Monday they cover.
+    STORY_SUBDIRS = ("arcs", "chapters", "chapter_briefs")
+    # story/arcs, story/chapters and story/chapter_briefs file names: the ISO
+    # Monday they cover.
     _DATED_STORY_FILE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.json$")
 
     def __init__(self):
@@ -272,9 +273,9 @@ class GoogleDriveSync:
 
     def _validate_local_story(self, root: Path, story_dir: Path) -> dict[Path, Path]:
         """
-        `story/`: an optional `config.json` plus the optional `arcs/` and
-        `chapters/` folders, each flat and holding only `YYYY-MM-DD.json`
-        files (the ISO Monday each arc/chapter starts on).
+        `story/`: an optional `config.json` plus the optional `arcs/`,
+        `chapters/` and `chapter_briefs/` folders, each flat and holding only
+        `YYYY-MM-DD.json` files (the ISO Monday each arc/chapter starts on).
         """
         manifest: dict[Path, Path] = {}
         allowed_names = {self.STORY_CONFIG_FILENAME, *self.STORY_SUBDIRS}

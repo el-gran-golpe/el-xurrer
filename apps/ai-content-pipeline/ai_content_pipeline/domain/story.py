@@ -234,29 +234,56 @@ class Chapter(BaseModel):
         return self.days[offset_days : offset_days + DAYS_PER_WEEK]
 
 
-class ChapterOutline(BaseModel):
+class ChapterBrief(BaseModel):
     """
-    A chapter's title, overall summary, and one short summary per week —
-    produced by a small/cheap outline call *before* any day-by-day content,
-    so a single LLM reply never has to carry a whole multi-week chapter's
-    worth of days at once (a real run got a 7-day reply for a 28-day
-    chapter). `StoryManager.plan_chapter` generates one of these first, then
-    one more call per week to fill in that week's `ChapterDay`s, using this
-    outline (and the days written so far for this chapter's earlier weeks)
-    for continuity. Not persisted on its own — only the assembled `Chapter`
-    is ever saved, and only once every week succeeded.
+    What one chapter has to do, written before any of its days: its goal,
+    conflict, where it starts and ends, which part of the arc it covers, and
+    one short summary per week. It is the acceptance criterion of the days:
+    `StoryManager.plan_chapter` writes them from it, one call per week (a
+    single reply never has to carry a whole multi-week chapter; a real run
+    got 7 days back for a 28-day chapter).
+
+    Stored on its own, keyed by the chapter's `start_week`, and
+    user-editable like an arc: with the approval gate on, the jobs DAG asks
+    a human to approve it before the days are written.
     """
 
+    arc_start_week: str
+    start_week: str  # ISO Monday, same as the chapter's
+    weeks: int
     title: str
+    goal: str
+    conflict: str
+    starting_point: str
+    ending_point: str
+    arc_part: str  # which part of the arc this chapter covers
     summary: str
     week_summaries: list[str]
 
-    @field_validator("week_summaries")
+    @field_validator("arc_start_week", "start_week")
     @classmethod
-    def must_not_be_empty(cls, value: list[str]) -> list[str]:
-        if not value:
-            raise ValueError("week_summaries must not be empty")
+    def week_fields_are_mondays(cls, value: str) -> str:
+        return _must_be_iso_monday(value)
+
+    @field_validator("weeks")
+    @classmethod
+    def weeks_at_least_one(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("weeks must be >= 1")
         return value
+
+    @model_validator(mode="after")
+    def one_summary_per_week(self) -> "ChapterBrief":
+        if len(self.week_summaries) != self.weeks:
+            raise ValueError(
+                f"Expected {self.weeks} week summaries, got {len(self.week_summaries)}"
+            )
+        return self
+
+    @property
+    def end_week(self) -> str:
+        start = date.fromisoformat(self.start_week)
+        return (start + timedelta(weeks=self.weeks - 1)).isoformat()
 
 
 class ChapterWeekDays(BaseModel):

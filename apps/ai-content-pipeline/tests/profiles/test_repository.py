@@ -5,7 +5,7 @@ import pytest
 from ai_content_pipeline.domain.plans import DayPlan, PostPlan, WeekPlan
 from ai_content_pipeline.domain.story import Arc, StoryConfig
 from ai_content_pipeline.domain.types import Platform, Profile
-from conftest import make_chapter, repository_for, write_persona
+from conftest import make_chapter, make_chapter_brief, repository_for, write_persona
 
 PLAN = WeekPlan(
     week="week_1",
@@ -318,6 +318,40 @@ def test_save_chapter_and_get_chapter_covering_round_trip(profile: Profile):
 
     assert repo.get_chapter_covering(profile, "2026-10-05") == chapter
     assert repo.get_chapter_covering(profile, "2026-10-12") == chapter
+
+
+def test_save_chapter_brief_and_get_chapter_brief_covering_round_trip(
+    profile: Profile,
+):
+    repo = repository_for(profile)
+    brief = make_chapter_brief("2026-10-05", weeks=2)
+
+    repo.save_chapter_brief(profile, brief)
+
+    assert repo.get_chapter_brief_covering(profile, "2026-10-12") == brief
+    assert repo.get_chapter_brief_covering(profile, "2026-10-19") is None
+    stored = profile.platform_info[Platform.META].inputs_path.parents[1] / "story"
+    assert (stored / "chapter_briefs" / "2026-10-05.json").is_file()
+
+
+def test_get_chapter_brief_reads_the_brief_stored_for_a_chapter_start(
+    profile: Profile,
+):
+    """Unlike the covering lookup, it finds the brief of a slot whatever
+    weeks it covers, and tells a missing file from one that does not read
+    back as a brief."""
+    repo = repository_for(profile)
+    brief = make_chapter_brief("2026-10-05", weeks=2)
+    repo.save_chapter_brief(profile, brief)
+    stored = profile.platform_info[Platform.META].inputs_path.parents[1] / "story"
+    (stored / "chapter_briefs" / "2026-11-02.json").write_text("{not json", "utf-8")
+
+    assert repo.get_chapter_brief(profile, "2026-10-05") == brief
+    assert repo.get_chapter_brief(profile, "2026-11-02") is None
+    assert repo.get_chapter_brief(profile, "2026-11-30") is None
+    assert repo.chapter_brief_file_exists(profile, "2026-10-05")
+    assert repo.chapter_brief_file_exists(profile, "2026-11-02")
+    assert not repo.chapter_brief_file_exists(profile, "2026-11-30")
 
 
 def test_get_chapter_covering_returns_none_outside_its_range(profile: Profile):
