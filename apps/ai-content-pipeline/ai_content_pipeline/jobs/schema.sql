@@ -123,7 +123,11 @@ CREATE TABLE IF NOT EXISTS publications (
 -- Telegram refuses it, so a problem the user never heard about is notified
 -- when it happens again.
 -- `message_id` is what Telegram returned, kept to edit or delete the
--- message later.
+-- message later. A notice with a `photo_path` is sent as that photo, its
+-- text as the caption; the bot deletes a sent photo at `delete_at` (set when
+-- it is sent to 47 h later, since Telegram only lets a bot delete messages
+-- younger than 48 h, and moved earlier when what it shows was rejected or
+-- published), then sets `deleted_at`. Telegram is not where images are kept.
 CREATE TABLE IF NOT EXISTS notices (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     dedup_key TEXT UNIQUE,
@@ -137,7 +141,12 @@ CREATE TABLE IF NOT EXISTS notices (
     error TEXT,
     -- 'sent', 'expired' (too old to be worth sending), 'rejected' (Telegram
     -- refused it for good, e.g. a malformed message) or NULL while pending.
-    outcome TEXT CHECK (outcome IS NULL OR outcome IN ('sent', 'expired', 'rejected'))
+    outcome TEXT CHECK (outcome IS NULL OR outcome IN ('sent', 'expired', 'rejected')),
+    -- Added after the table first shipped: `JobStore._add_missing_columns`
+    -- adds them to an older DB.
+    photo_path TEXT,
+    delete_at TEXT,
+    deleted_at TEXT
 );
 
 -- Human approvals of what the pipeline generated (`jobs/approvals.py`).

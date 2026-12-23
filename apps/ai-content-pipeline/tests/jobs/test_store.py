@@ -1,4 +1,5 @@
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 from ai_content_pipeline.domain.types import Platform
 from ai_content_pipeline.jobs.store import (
@@ -565,3 +566,71 @@ def test_fail_running_marks_only_running_jobs_failed_and_returns_them():
     assert store.status("b") == JobStatus.DONE
     assert store.status("c") == JobStatus.PENDING
     assert store.all_jobs()[0]["error"] == "no progress for 1:00:00"
+
+
+# ---------------- photo notices ----------------
+
+
+def test_schema_adds_the_photo_columns_to_an_older_notices_table(tmp_path):
+    db_path = tmp_path / "state.db"
+    old_conn = sqlite3.connect(str(db_path))
+    old_conn.executescript(
+        """
+        CREATE TABLE notices (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            dedup_key TEXT UNIQUE,
+            text TEXT NOT NULL,
+            reply_markup TEXT,
+            created_at TEXT NOT NULL,
+            sent_at TEXT,
+            message_id INTEGER,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            error TEXT,
+            outcome TEXT CHECK (outcome IS NULL OR outcome IN ('sent', 'expired', 'rejected'))
+        );
+        INSERT INTO notices (text, created_at) VALUES ('old', '2026-12-20T00:00:00+00:00');
+        """
+    )
+    old_conn.commit()
+    old_conn.close()
+
+    store = JobStore(db_path)
+    store.add_notice("new", photo=tmp_path / "a.jpeg")
+
+    assert [(n["text"], n["photo"]) for n in store.unsent_notices()] == [
+        ("old", None),
+        ("new", tmp_path / "a.jpeg"),
+    ]
+    store.close()
+    assert JobStore(db_path).unsent_notices()[1]["photo"] == tmp_path / "a.jpeg"
+
+
+def test_a_sent_photo_is_deleted_at_most_47_hours_after_it_was_sent(tmp_path):
+    store = JobStore(":memory:")
+    photo_id = store.add_notice("look", dedup_key="photo", photo=tmp_path / "a.jpeg")
+    text_id = store.add_notice("plain")
+    assert photo_id is not None and text_id is not None
+    store.mark_notice_sent(photo_id, 501)
+    store.mark_notice_sent(text_id, 502)
+    now = datetime.now(timezone.utc)
+
+    assert store.notices_to_delete(now) == []
+    due = store.notices_to_delete(now + timedelta(hours=47, minutes=1))
+    assert due == [{"id": photo_id, "message_id": 501}]
+
+    store.mark_notice_deleted(photo_id)
+    assert store.notices_to_delete(now + timedelta(hours=47, minutes=1)) == []
+
+
+def test_a_sent_photo_can_be_deleted_right_away_and_text_never_is(tmp_path):
+    store = JobStore(":memory:")
+    photo_id = store.add_notice("look", dedup_key="photo", photo=tmp_path / "a.jpeg")
+    text_id = store.add_notice("plain", dedup_key="text")
+    assert photo_id is not None and text_id is not None
+    store.mark_notice_sent(photo_id, 501)
+    store.mark_notice_sent(text_id, 502)
+
+    store.delete_sent_photo("photo")
+    store.delete_sent_photo("text")
+
+    assert store.notices_to_delete() == [{"id": photo_id, "message_id": 501}]

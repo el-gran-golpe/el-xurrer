@@ -40,6 +40,24 @@ class FakeAPI:
         self.sent.append((chat_id, text))
         return {"message_id": 100 + len(self.sent)}
 
+    photos: list = []
+    deleted: list = []
+    caption_edits: list = []
+    delete_error: TelegramAPIError | None = None
+
+    def send_photo(self, chat_id, photo, caption="", spoiler=True, reply_markup=None):
+        self.photos = [*self.photos, (chat_id, photo, caption, spoiler, reply_markup)]
+        return {"message_id": 300 + len(self.photos)}
+
+    def delete_message(self, chat_id, message_id):
+        if self.delete_error is not None:
+            error, self.delete_error = self.delete_error, None
+            raise error
+        self.deleted = [*self.deleted, (chat_id, message_id)]
+
+    def edit_message_caption(self, chat_id, message_id, caption, reply_markup=None):
+        self.caption_edits = [*self.caption_edits, (chat_id, message_id, caption)]
+
     edits: list = []
     answers: list = []
     edit_error: TelegramAPIError | None = None
@@ -456,3 +474,91 @@ def test_an_added_command_is_answered_and_listed_in_the_help(tmp_path):
         "paused",
         HELP_TEXT + "\n/pausa - pause the GPU session",
     ]
+
+
+# ---------------- photos ----------------
+
+
+def test_a_photo_notice_is_sent_as_a_spoiler_photo_with_its_text_as_caption(
+    tmp_path,
+):
+    db = tmp_path / "state.db"
+    photo = tmp_path / "day_1.jpeg"
+    photo.write_bytes(b"jpeg")
+    store = JobStore(db)
+    store.add_notice("x" * 2000, photo=photo, reply_markup={"inline_keyboard": []})
+    store.add_notice("plain")
+    store.close()
+    api = FakeAPI()
+
+    _bot(db, api).run_once()
+
+    ((chat, sent_photo, caption, spoiler, markup),) = api.photos
+    assert (chat, sent_photo, spoiler, markup) == (
+        CHAT,
+        photo,
+        True,
+        {"inline_keyboard": []},
+    )
+    assert len(caption) <= 1024 and caption.endswith("(truncated)")
+    assert api.sent == [(CHAT, "plain")]
+    assert JobStore(db).unsent_notices() == []
+
+
+def test_a_photo_notice_whose_file_is_gone_is_refused_and_the_rest_go_on(tmp_path):
+    db = tmp_path / "state.db"
+    store = JobStore(db)
+    store.add_notice("look", photo=tmp_path / "gone.jpeg")
+    store.add_notice("plain")
+    store.close()
+    api = FakeAPI()
+
+    _bot(db, api).run_once()
+
+    assert api.photos == []
+    assert api.sent == [(CHAT, "plain")]
+    assert JobStore(db).unsent_notices() == []
+
+
+def test_photos_due_for_deletion_are_deleted_once_even_when_telegram_refuses(
+    tmp_path,
+):
+    db = tmp_path / "state.db"
+    store = JobStore(db)
+    first = store.add_notice("a", dedup_key="a", photo=tmp_path / "a.jpeg")
+    second = store.add_notice("b", dedup_key="b", photo=tmp_path / "b.jpeg")
+    assert first is not None and second is not None
+    store.mark_notice_sent(first, 11)
+    store.mark_notice_sent(second, 12)
+    store.delete_sent_photo("a")
+    store.delete_sent_photo("b")
+    store.close()
+    api = FakeAPI()
+    # Too old, or already deleted by the user: nothing left to do.
+    api.delete_error = TelegramAPIError(
+        "deleteMessage", 400, "message can't be deleted"
+    )
+    bot = _bot(db, api)
+
+    bot.run_once()
+    bot.run_once()
+
+    assert api.deleted == [(CHAT, 12)]
+    assert JobStore(db).notices_to_delete() == []
+
+
+def test_a_button_under_a_photo_edits_its_caption(held_arc):
+    db, approval_id = held_arc
+    tap = _tap(1, f"approval:{approval_id}:approve")
+    message = tap["callback_query"]["message"]
+    message["caption"] = message.pop("text")
+    message["photo"] = [{"file_id": "f"}]
+    api = FakeAPI(updates=[tap])
+
+    _bot(db, api).run_once()
+
+    ((chat, message_id, caption),) = api.caption_edits
+    assert (chat, message_id) == (CHAT, 7)
+    assert caption.startswith("Arc for haru from 2027-01-04 waits for your approval")
+    assert "approved" in caption
+    assert api.edits == []

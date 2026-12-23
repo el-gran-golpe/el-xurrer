@@ -28,6 +28,16 @@ from ai_content_pipeline.jobs.store import JobStore
 
 # An unsent notice older than this is dropped instead of sent late.
 NOTICE_MAX_AGE = timedelta(days=1)
+# Telegram's limit for a photo caption (a message's text allows 4096).
+MAX_CAPTION_CHARS = 1024
+
+
+def fit_caption(text: str) -> str:
+    if len(text) <= MAX_CAPTION_CHARS:
+        return text
+    return text[: MAX_CAPTION_CHARS - 15].rstrip() + "\n… (truncated)"
+
+
 _MIN_BACKOFF_SECONDS = 5
 _MAX_BACKOFF_SECONDS = 300
 
@@ -64,6 +74,25 @@ class BotAPI(Protocol):
     ) -> Any: ...
 
     def answer_callback_query(self, callback_query_id: str, text: str = "") -> Any: ...
+
+    def send_photo(
+        self,
+        chat_id: int,
+        photo: Path,
+        caption: str = "",
+        spoiler: bool = True,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+
+    def edit_message_caption(
+        self,
+        chat_id: int,
+        message_id: int,
+        caption: str,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> Any: ...
+
+    def delete_message(self, chat_id: int, message_id: int) -> Any: ...
 
 
 Command = Callable[[JobStore], str]
@@ -147,6 +176,7 @@ class TelegramBot:
         store = JobStore(self._db_path)
         try:
             self._send_notices(store)
+            self._delete_photos(store)
             updates = self._api.get_updates(self._offset, timeout=self._poll_seconds)
             for update in updates:
                 try:
@@ -162,10 +192,25 @@ class TelegramBot:
     def _send_notices(self, store: JobStore) -> None:
         store.expire_notices(older_than=NOTICE_MAX_AGE)
         for notice in store.unsent_notices():
+            photo = notice["photo"]
+            if photo is not None and not photo.is_file():
+                # Replaced or removed before it could be sent: what it showed
+                # is gone, so there is nothing left to ask or tell.
+                store.mark_notice_rejected(notice["id"], f"photo {photo} is gone")
+                logger.warning("Notice {} not sent: {} is gone", notice["id"], photo)
+                continue
             try:
-                result = self._api.send_message(
-                    self._chat_id, notice["text"], notice["reply_markup"]
-                )
+                if photo is not None:
+                    result = self._api.send_photo(
+                        self._chat_id,
+                        photo,
+                        caption=fit_caption(notice["text"]),
+                        reply_markup=notice["reply_markup"],
+                    )
+                else:
+                    result = self._api.send_message(
+                        self._chat_id, notice["text"], notice["reply_markup"]
+                    )
             except TelegramAPIError as e:
                 if e.status == 401:
                     raise
@@ -179,6 +224,23 @@ class TelegramBot:
                 # even when polling would return at once.
                 raise
             store.mark_notice_sent(notice["id"], (result or {}).get("message_id"))
+
+    def _delete_photos(self, store: JobStore) -> None:
+        """Deletes the sent photos that are due (`JobStore.notices_to_delete`).
+        A refusal for good (already deleted, too old) counts as done; any
+        other failure ends the round, like a failed send."""
+        for notice in store.notices_to_delete():
+            try:
+                self._api.delete_message(self._chat_id, int(notice["message_id"]))
+            except TelegramAPIError as e:
+                if e.status == 401 or not _is_permanent(e):
+                    raise
+                logger.warning(
+                    "Telegram did not delete message {}: {}", notice["message_id"], e
+                )
+                store.mark_notice_deleted(notice["id"], str(e))
+                continue
+            store.mark_notice_deleted(notice["id"])
 
     def _handle(self, store: JobStore, update: dict[str, Any]) -> None:
         callback = update.get("callback_query")
@@ -218,7 +280,16 @@ class TelegramBot:
         data = str(callback.get("data") or "")
         handler = self._buttons.get(data.split(":", 1)[0])
         reply = (handler(store, data) if handler is not None else None) or ""
-        if reply:
+        if reply and "photo" in message:
+            caption = with_answer(
+                str(message.get("caption") or ""), reply, MAX_CAPTION_CHARS
+            )
+            self._ignore_refusal(
+                lambda: self._api.edit_message_caption(
+                    self._chat_id, int(message["message_id"]), caption
+                )
+            )
+        elif reply:
             text = with_answer(
                 str(message.get("text") or ""), reply, notices.MAX_MESSAGE_CHARS
             )
