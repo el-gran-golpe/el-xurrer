@@ -32,7 +32,7 @@ def tick_lock(db_path: Path) -> Iterator[bool]:
     """
     Tries to take the exclusive lock of the jobs DB at `db_path` and yields
     whether it got it, without waiting. `jobs serve` holds it during each
-    tick, and `jobs run`/`jobs seed-publications` for their whole run, so
+    tick, and `jobs run` for its whole run, so
     two processes never publish the same day at once: the per-day record is
     written after the platform call, so both could see a day as unpublished.
 

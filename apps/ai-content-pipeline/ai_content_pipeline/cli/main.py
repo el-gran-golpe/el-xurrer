@@ -67,17 +67,8 @@ def main_callback(ctx: typer.Context):
 
     _print_startup_preflight_banner()
 
-    # `jobs seed-publications` only writes the local jobs DB and promises
-    # that no API is called: it needs the profiles, which load from the
-    # local resources, but never a Drive pull (temporary, goes away with the
-    # command).
-    seeding = len(sys.argv) >= 3 and (sys.argv[1], sys.argv[2]) == (
-        "jobs",
-        "seed-publications",
-    )
     try:
-        if not seeding:
-            get_gdrive_sync().pull(profile_repository.resource_path)
+        get_gdrive_sync().pull(profile_repository.resource_path)
     except Exception as e:
         logger.error("Failed to sync resources from Google Drive: {}", e)
         raise typer.Exit(1)
