@@ -159,6 +159,17 @@ def test_status_text_lists_what_waits_for_an_approval(monkeypatch):
     )
 
 
+def test_status_text_shows_the_open_gpu_session():
+    store = _store()
+    assert "GPU session" not in notices.status_text(store, today=date(2026, 12, 23))
+    session_id = store.create_gpu_session("2026-12-27T11:00:00+00:00")
+    store.update_gpu_session(session_id, state="paused")
+
+    text = notices.status_text(store, today=date(2026, 12, 23))
+
+    assert f"GPU session #{session_id}: paused, 0 image(s) waiting" in text
+
+
 def test_status_text_fits_one_telegram_message():
     store = _store()
     for week in range(60):

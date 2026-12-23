@@ -161,3 +161,34 @@ CREATE TABLE IF NOT EXISTS approvals (
     decided_by TEXT
 );
 CREATE INDEX IF NOT EXISTS approvals_by_subject ON approvals (kind, profile, subject);
+
+-- `jobs serve`'s GPU sessions (`jobs/gpu.py`): the GPU machine is borrowed
+-- for a batch of images, and at most one session is open (state other than
+-- 'done') at a time.
+CREATE TABLE IF NOT EXISTS gpu_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    state TEXT NOT NULL CHECK (state IN (
+        'requested', 'approved', 'postponed', 'running', 'paused', 'done'
+    )),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    -- After this, the session no longer waits for the GPU window.
+    deadline TEXT NOT NULL,
+    postponed_until TEXT,
+    -- When the consent request was last queued; NULL until it is.
+    asked_at TEXT,
+    -- When the Wake-on-LAN packet was sent; NULL if the machine was on. The
+    -- machine powers itself off at the end only when it booted after this.
+    woken_at TEXT,
+    -- When the packet was last sent again, for a machine that did not come up.
+    last_wake_at TEXT,
+    started_at TEXT,
+    finished_at TEXT
+);
+
+-- Last time each outside agent checked in, e.g. 'gpu_host' for the agent
+-- script running on the GPU machine.
+CREATE TABLE IF NOT EXISTS heartbeats (
+    name TEXT PRIMARY KEY,
+    seen_at TEXT NOT NULL
+);

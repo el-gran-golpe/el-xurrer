@@ -420,3 +420,39 @@ def test_the_answer_stays_on_a_request_too_long_to_add_it_to(held_arc):
     assert len(text) <= notices.MAX_MESSAGE_CHARS
     assert text.startswith("xxx")
     assert "approved" in text.splitlines()[-1]
+
+
+def test_buttons_of_another_kind_go_to_their_own_handler(tmp_path):
+    db = tmp_path / "state.db"
+    JobStore(db).close()
+    api = FakeAPI(updates=[_tap(5, "gpu:3:pause"), _tap(6, "unknown:1")])
+    bot = _bot(db, api)
+    seen = []
+
+    def handler(store, data):
+        seen.append(data)
+        return "GPU session #3 paused"
+
+    bot.add_button_handler("gpu", handler)
+
+    bot.run_once()
+
+    assert seen == ["gpu:3:pause"]
+    ((_, message_id, text, _),) = api.edits
+    assert message_id == 7 and text.endswith("GPU session #3 paused")
+    assert api.answers == [("cb5", "GPU session #3 paused"), ("cb6", "")]
+
+
+def test_an_added_command_is_answered_and_listed_in_the_help(tmp_path):
+    db = tmp_path / "state.db"
+    JobStore(db).close()
+    api = FakeAPI(updates=[_message(1, "/pausa"), _message(2, "/nope")])
+    bot = _bot(db, api)
+    bot.add_command("/pausa", lambda store: "paused", "pause the GPU session")
+
+    bot.run_once()
+
+    assert [text for _, text in api.sent] == [
+        "paused",
+        HELP_TEXT + "\n/pausa - pause the GPU session",
+    ]
