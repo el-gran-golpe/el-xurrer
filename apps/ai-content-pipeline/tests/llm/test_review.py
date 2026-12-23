@@ -1,9 +1,15 @@
-"""Tests for `llm/review.py:TextReviewer`, with a fake router."""
+"""Tests for `llm/review.py:TextReviewer` and `ImageReviewer`, with a fake
+router."""
 
 import pytest
 
 from ai_content_pipeline.llm.error_handlers.exceptions import NoCandidateModelsError
-from ai_content_pipeline.llm.review import ReviewStatus, TextReviewer, Verdict
+from ai_content_pipeline.llm.review import (
+    ImageReviewer,
+    ReviewStatus,
+    TextReviewer,
+    Verdict,
+)
 
 
 class _Router:
@@ -88,3 +94,32 @@ def test_an_unreachable_reviewer_leaves_it_to_a_human():
         "(NoCandidateModelsError: every model is excluded).",
     )
     assert len(router.prompts) == 1
+
+
+def test_an_image_is_reviewed_against_its_description(tmp_path):
+    image = tmp_path / "post.jpeg"
+    image.write_bytes(b"jpeg")
+    router = _Router('{"verdict": "fail", "feedback": "Her hand has six fingers."}')
+
+    verdict = ImageReviewer(router, sensitive=False).review(
+        "A woman running at dawn", image, ["is safe for work;", "has no defects."]
+    )
+
+    assert verdict == Verdict(ReviewStatus.FAIL, "Her hand has six fingers.")
+    (prompt,) = router.prompts
+    assert prompt.image == image
+    assert "<description>\nA woman running at dawn\n</description>" in prompt.prompt
+    assert "- is safe for work;\n- has no defects." in prompt.prompt
+    assert prompt.output_as_json is True
+    assert prompt.is_sensitive_content is False
+
+
+def test_an_image_no_model_can_see_is_left_to_a_human(tmp_path):
+    image = tmp_path / "post.jpeg"
+    image.write_bytes(b"jpeg")
+    router = _Router(NoCandidateModelsError("none takes images"))
+
+    verdict = ImageReviewer(router, sensitive=False).review("A run", image, ["ok."])
+
+    assert verdict.status is ReviewStatus.DOUBT
+    assert "could not be reached" in verdict.feedback

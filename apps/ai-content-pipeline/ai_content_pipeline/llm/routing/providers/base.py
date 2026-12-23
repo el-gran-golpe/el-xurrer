@@ -15,7 +15,9 @@ class LLMProvider(ABC):
     @abstractmethod
     def fetch_catalog(self, api_key: str) -> list[dict[str, Any]]:
         """Return this provider's usable models, each shaped like:
-        {"id": str, "limits": {"max_input_tokens": int, "max_output_tokens": int}}.
+        {"id": str, "limits": {"max_input_tokens": int, "max_output_tokens": int},
+         "input_modalities": [str, ...]}. A model whose `input_modalities`
+        lacks "image" (or is missing) is never sent a prompt with an image.
         """
 
     @abstractmethod
@@ -23,10 +25,11 @@ class LLMProvider(ABC):
         self,
         api_key: str,
         model_id: str,
-        conversation: list[dict[str, str]],
+        conversation: list[dict[str, Any]],
         output_as_json: bool,
     ) -> str:
-        """Return the assistant reply.
+        """Return the assistant reply. A message's `content` is a string, or
+        a list of OpenAI-style parts when it carries an image.
 
         Raises RateLimitError on quota exhaustion, requests.HTTPError (400) when the
         request itself is rejected (e.g. unsupported JSON mode), or a generic Exception

@@ -56,6 +56,9 @@ class PromptItem(BaseModel):
     system_prompt: str
     output_as_json: bool
     is_sensitive_content: bool
+    # A local image sent along with the prompt (the AI image reviewer); only
+    # models that take images as input are offered such a prompt.
+    image: Path | None = None
 
     @field_validator("prompt", "cache_key", "system_prompt")
     @classmethod

@@ -52,6 +52,8 @@ class ModelClassifier:
                 continue
             if output_as_json and model.supports_json_format is False:
                 continue
+            if prompt_item.image is not None and not model.accepts_images:
+                continue
             ranked.append(model)
         return ranked
 
@@ -96,6 +98,7 @@ class ModelClassifier:
                 "elo": 1.0,
                 "max_input_tokens": max_input_tokens,
                 "max_output_tokens": max_output_tokens,
+                "accepts_images": "image" in (model.get("input_modalities") or []),
             }
 
             cached_state = self.model_cache.get_model_state(

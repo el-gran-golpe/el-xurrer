@@ -435,3 +435,110 @@ def test_the_fallback_is_offered_for_json_even_if_the_cache_says_it_cannot(
     classifier.mark_model_json_support(model, False)
 
     assert router.get_response(_prompt_item(output_as_json=True)) == '{"ok": true}'
+
+
+# ---------------- prompts with an image ----------------
+
+
+class _VisionProvider(LLMProvider):
+    """A text-only model listed first, then one that also takes images."""
+
+    def __init__(self) -> None:
+        self.provider_id = "openrouter"
+        self.is_paid = False
+        self.calls: list[tuple[str, Any]] = []
+
+    def fetch_catalog(self, api_key: str) -> list[dict[str, Any]]:
+        return [
+            {"id": "text-only", "limits": {}, "input_modalities": ["text"]},
+            {"id": "sees-images", "limits": {}, "input_modalities": ["text", "image"]},
+        ]
+
+    def chat_completion(self, api_key, model_id, conversation, output_as_json) -> str:
+        self.calls.append((model_id, conversation))
+        return "ok"
+
+
+def _vision_router(tmp_path) -> tuple[ModelRouter, _VisionProvider]:
+    provider = _VisionProvider()
+    router = ModelRouter(
+        free_provider_keys={"openrouter": ["key1"]},
+        deepseek_api_key="deepseek-key",
+        model_cache=ModelCache(cache_dir=tmp_path / "cache", now=lambda: NOW),
+        free_providers=[provider],
+        deepseek_provider=_SucceedingProvider("deepseek", is_paid=True),
+    )
+    router.initialize_model_classifiers(models_to_scan=None)
+    return router, provider
+
+
+def test_a_prompt_with_an_image_only_reaches_models_that_take_images(tmp_path):
+    image = tmp_path / "post.jpeg"
+    image.write_bytes(b"\xff\xd8jpeg")
+    router, provider = _vision_router(tmp_path)
+    prompt = _prompt_item().model_copy(update={"image": image})
+
+    assert router.get_response(prompt) == "ok"
+
+    ((model_id, conversation),) = provider.calls
+    assert model_id == "sees-images"
+    assert conversation[1] == {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Write a short answer."},
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:image/jpeg;base64,/9hqcGVn"},
+            },
+        ],
+    }
+
+
+def test_a_prompt_without_an_image_keeps_plain_text_and_any_model(tmp_path):
+    router, provider = _vision_router(tmp_path)
+
+    router.get_response(_prompt_item())
+
+    ((model_id, conversation),) = provider.calls
+    assert model_id == "text-only"
+    assert conversation[1] == {"role": "user", "content": "Write a short answer."}
+
+
+def test_a_prompt_with_an_image_and_no_model_that_takes_images_finds_none(tmp_path):
+    image = tmp_path / "post.jpeg"
+    image.write_bytes(b"jpeg")
+    router, _ = _router_with_free_and_deepseek(tmp_path)
+
+    with pytest.raises(NoCandidateModelsError):
+        router.get_response(_prompt_item().model_copy(update={"image": image}))
+
+
+def test_the_openrouter_catalog_keeps_what_each_model_takes_as_input(monkeypatch):
+    from ai_content_pipeline.llm.routing.providers import (
+        openai_compatible_provider as module,
+    )
+
+    class _Reply:
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "data": [
+                    {
+                        "id": "vision:free",
+                        "context_length": 8,
+                        "architecture": {"input_modalities": ["text", "image"]},
+                    },
+                    {"id": "plain:free", "context_length": 8},
+                ]
+            }
+
+    monkeypatch.setattr(module.requests, "get", lambda url, timeout: _Reply())
+
+    catalog = module.OPENROUTER_PROVIDER.fetch_catalog("key")
+
+    assert [(m["id"], m["input_modalities"]) for m in catalog] == [
+        ("vision:free", ["text", "image"]),
+        ("plain:free", []),
+    ]

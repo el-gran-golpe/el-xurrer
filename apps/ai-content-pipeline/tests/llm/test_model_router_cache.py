@@ -225,3 +225,25 @@ def test_cache_namespaces_providers_independently(tmp_path):
 
     assert (tmp_path / "openrouter_catalog.json").exists()
     assert (tmp_path / "deepseek_catalog.json").exists()
+
+
+def test_a_catalog_cached_before_input_modalities_were_kept_is_fetched_again(
+    tmp_path,
+):
+    """Without this, models that take images would stay unknown for up to
+    a day after an upgrade, until the old catalog expired."""
+    import json
+
+    cache = ModelCache(cache_dir=tmp_path, now=lambda: NOW)
+    cache.catalog_path("openrouter").write_text(
+        json.dumps({"fetched_at": NOW.isoformat(), "models": [{"id": "old"}]})
+    )
+    fetched = []
+
+    def fetch() -> list[dict[str, Any]]:
+        fetched.append(True)
+        return [{"id": "new", "limits": {}, "input_modalities": ["text"]}]
+
+    assert [m["id"] for m in cache.get_catalog("openrouter", fetch)] == ["new"]
+    assert [m["id"] for m in cache.get_catalog("openrouter", fetch)] == ["new"]
+    assert fetched == [True]

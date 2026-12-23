@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 from loguru import logger
 
@@ -19,10 +19,12 @@ class LLMModel:
     is_quota_exhausted: bool = False
     max_input_tokens: int = 0
     max_output_tokens: int = 0
+    # Takes images as input (the catalog's `input_modalities`).
+    accepts_images: bool = False
 
     def get_model_response(
         self,
-        conversation: list[dict[str, str]],
+        conversation: list[dict[str, Any]],
         output_as_json: bool,
     ) -> str:
         logger.info("Using model: {}", self.identifier)

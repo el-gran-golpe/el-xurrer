@@ -1,6 +1,8 @@
+import base64
+import mimetypes
 from datetime import timedelta
 from time import sleep
-from typing import Optional, Generator
+from typing import Any, Optional, Generator
 
 from loguru import logger
 
@@ -28,6 +30,20 @@ INLINE_WAIT_THRESHOLD_SECONDS = 60
 MAX_INLINE_WAIT_RETRIES = (
     1  # avoid infinite loops if the API keeps saying "come back soon"
 )
+
+
+def _user_content(prompt_item: PromptItem) -> str | list[dict[str, Any]]:
+    """The prompt as the user message's content: plain text, or text plus
+    the prompt's image inline as a base64 data URL (OpenAI content parts),
+    which OpenRouter forwards to every model that takes images."""
+    if prompt_item.image is None:
+        return prompt_item.prompt
+    mime = mimetypes.guess_type(prompt_item.image.name)[0] or "image/jpeg"
+    encoded = base64.b64encode(prompt_item.image.read_bytes()).decode("ascii")
+    return [
+        {"type": "text", "text": prompt_item.prompt},
+        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}},
+    ]
 
 
 class ModelRouter:
@@ -182,9 +198,9 @@ class ModelRouter:
                     )
 
     def get_response(self, prompt_item: PromptItem) -> str:
-        conversation = [
+        conversation: list[dict[str, Any]] = [
             {"role": "system", "content": prompt_item.system_prompt},
-            {"role": "user", "content": prompt_item.prompt},
+            {"role": "user", "content": _user_content(prompt_item)},
         ]
         output_as_json = prompt_item.output_as_json
 
@@ -230,7 +246,7 @@ class ModelRouter:
         self,
         provider_id: str,
         classifiers: list[ModelClassifier],
-        conversation: list[dict[str, str]],
+        conversation: list[dict[str, Any]],
         output_as_json: bool,
         prompt_item: PromptItem,
     ) -> tuple[Optional[str], Optional[tuple[LLMModel, float]], Optional[Exception]]:
@@ -299,7 +315,7 @@ class ModelRouter:
         self,
         classifier: ModelClassifier,
         candidates: list[LLMModel],
-        conversation: list[dict[str, str]],
+        conversation: list[dict[str, Any]],
         output_as_json: bool,
     ) -> tuple[Optional[str], Optional[tuple[LLMModel, float]], Optional[Exception]]:
         """
