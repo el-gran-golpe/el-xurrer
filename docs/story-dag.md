@@ -22,7 +22,7 @@ flowchart TD
     A3 -- ok --> AP
     AP{"approved, or<br/>nobody asked?"}
     AP -- yes --> C1
-    C1{"chapter covering W<br/>on disk?"}
+    C1{"days of W<br/>on disk?"}
     C1 -- no --> B1{"its brief on disk?"}
     B1 -- no --> B2["generate the brief<br/>(asks for approval)"]
     B1 -- yes --> BR{"brief rejected?"}
@@ -31,13 +31,22 @@ flowchart TD
     B2 -- ok --> BA
     B3 -- ok --> BA
     BA{"brief approved, or<br/>nobody asked?"}
-    BA -- yes --> C2["write the chapter from the brief<br/>1 call per week"]
+    BA -- yes --> M["M = first unwritten week<br/>of the chapter"]
+    M --> WB{"M's week brief on disk<br/>and not rejected?"}
+    WB -- no --> WG["generate it<br/>(asks for approval)"]
+    WB -- yes --> WA
+    WG -- ok --> WA
+    WA{"week brief approved,<br/>or nobody asked?"}
+    WA -- yes --> C2["write M's 7 days<br/>from its week brief"]
+    C2 -- "M before W" --> M
     C1 -- yes --> E1{"a day's situation edited<br/>but not its angles?<br/>(week not started)"}
     E1 -- yes --> E2["regenerate those days' angles"]
   end
 
   AP -- no --> HOLD["waiting: story job back to pending<br/>no plan for W, no story W+1<br/>next run tries again"]
   BA -- no --> HOLD
+  WA -- no --> HOLD
+  WG -- fails --> SF
   B2 -- fails --> SF
   B3 -- fails --> SF
   A2 -- fails --> SF["story_failed<br/>no plan for W, no story W+1"]
@@ -46,11 +55,11 @@ flowchart TD
   E2 -- fails --> SF
   E1 -- no --> OK["arc + chapter ready"]
   E2 -- ok --> OK
-  C2 -- ok --> OK
+  C2 -- "M = W" --> OK
 
   OK --> NX{"weeks left?"}
   NX -- yes --> NEXT(["story · W+1"])
-  OK --> LA{"an arc or chapter brief of the next<br/>STORY_APPROVAL_LEAD_WEEKS weeks<br/>missing or rejected?"}
+  OK --> LA{"an arc, chapter brief or week brief<br/>of the next STORY_APPROVAL_LEAD_WEEKS weeks<br/>missing or rejected?"}
   LA -- yes --> LG["generate it<br/>and ask for its approval"]
   OK --> H
 
@@ -83,10 +92,11 @@ flowchart TD
   its situation and angles. Editing only a situation regenerates that day's
   angles; editing the angles too keeps yours. Days in a week that already
   started are never touched.
-- **Retries.** The arc, the chapter brief, each chapter week, each angle
-  refresh and each plan get 5 attempts. After an invalid reply that model is
-  excluded, and the last attempt goes to the paid fallback (DeepSeek). If any
-  chapter call fails, nothing is saved.
+- **Retries.** The arc, the chapter brief, each week brief, each chapter
+  week, each angle refresh and each plan get 5 attempts. After an invalid
+  reply that model is excluded, and the last attempt goes to the paid
+  fallback (DeepSeek). The story step saves each chapter week as soon as it
+  is written; elsewhere a chapter saves nothing if any of its calls fails.
 - **Isolation.** Platform P's plan only sees the chapter's situation and P's
   own angle, never the arc or the other platform's angle or notes.
 - **What triggers a re-plan.** Only a change in that plan's fingerprint:
@@ -95,13 +105,14 @@ flowchart TD
 - **Sizes.** `story/config.json` holds `arc_weeks` (default 12) and
   `chapter_weeks` (default 4). Chapters tile the arc from its start; the last
   one may be shorter.
-- **Approval.** With `STORY_APPROVAL_REQUIRED` on (the default), an arc or
-  chapter brief the story step generates waits for an answer on Telegram or
-  `jobs approve` / `jobs reject`; one nobody was asked about counts as
-  approved, and a week whose chapter already exists needs no brief.
-  Generating the next ones ahead never blocks week W, and a failure there is
-  retried on a later run. Without the gate, the brief is generated together
-  with the chapter.
+- **Approval.** With `STORY_APPROVAL_REQUIRED` on (the default), an arc, a
+  chapter brief or a week brief the story step generates waits for an answer
+  on Telegram or `jobs approve` / `jobs reject`; one nobody was asked about
+  counts as approved, and a week whose days already exist needs no brief.
+  The chapter is written a week at a time, each week from its approved week
+  brief. Generating the next ones ahead never blocks week W, and a failure
+  there is retried on a later run. Without the gate, the chapter brief is
+  generated together with the whole chapter and no week brief is made.
 - **Outside `jobs run`.** `meta plan`, `fanvue plan` and `all run_all` also
   make sure the arc and chapter exist (and reconcile hand edits) before
   planning, without fingerprints or frozen weeks.

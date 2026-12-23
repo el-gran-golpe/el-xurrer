@@ -92,6 +92,13 @@ _IMAGE_KIND_LABELS = {
 }
 
 
+# A `chapter_done` event with a `stage` is one step of a chapter, not the
+# whole chapter.
+_STORY_STAGE_LABELS = {
+    "brief": "chapter brief generated",
+    "week_brief": "week brief generated",
+    "week": "chapter week written",
+}
 _STORY_KIND_LABELS = {
     "arc_done": "arc generated",
     "arc_reused": "arc reused",
@@ -151,9 +158,9 @@ def build_run_rows(events: list[dict[str, Any]]) -> list[RunRow]:
         elif kind == "plan_frozen":
             row.outcome = OUTCOME_FROZEN
         elif kind in ("arc_done", "chapter_done"):
-            label = _STORY_KIND_LABELS[kind]
-            if detail.get("stage") == "brief":
-                label = "chapter brief generated"
+            label = _STORY_STAGE_LABELS.get(
+                str(detail.get("stage", "")), _STORY_KIND_LABELS[kind]
+            )
             row.story = _append_story(row.story, label)
             row.outcome = OUTCOME_PLANNED
         elif kind in ("arc_reused", "chapter_reused"):

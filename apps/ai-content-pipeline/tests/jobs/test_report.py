@@ -1,3 +1,4 @@
+import pytest
 from ai_content_pipeline.jobs import report
 
 
@@ -390,3 +391,22 @@ def test_build_run_rows_names_a_generated_chapter_brief():
     )
 
     assert [row.story for row in rows] == ["chapter brief generated"]
+
+
+@pytest.mark.parametrize(
+    ("stage", "label"),
+    [("week_brief", "week brief generated"), ("week", "chapter week written")],
+)
+def test_build_run_rows_names_each_step_of_a_chapter_written_week_by_week(stage, label):
+    rows = report.build_run_rows(
+        [
+            _event(
+                platform=None,
+                kind="chapter_done",
+                detail={"start_week": "2026-09-01", "stage": stage},
+                job_id="story:haru:2026-09-08",
+            )
+        ]
+    )
+
+    assert [row.story for row in rows] == [label]
