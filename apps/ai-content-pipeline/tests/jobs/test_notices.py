@@ -9,6 +9,7 @@ A failure that repeats every tick is notified once, until its job recovers.
 from datetime import date, datetime, timedelta, timezone
 
 from ai_content_pipeline.domain.types import Platform
+from ai_content_pipeline.config import settings
 from ai_content_pipeline.jobs import notices
 from ai_content_pipeline.jobs.store import JobEventKind, JobStore, JobType
 
@@ -144,6 +145,18 @@ def test_status_text_shows_the_last_run_failures_and_upcoming_weeks():
     assert "plan haru meta 2026-12-28: model said no" in text
     assert "haru meta 2026-12-28" in text
     assert "2026-11-30" not in text
+
+
+def test_status_text_lists_what_waits_for_an_approval(monkeypatch):
+    monkeypatch.setattr(settings, "story_approval_required", True)
+    store = JobStore(":memory:")
+    approval_id = store.add_approval("arc", "haru", "2027-01-04")
+
+    text = notices.status_text(store, today=date(2026, 12, 23))
+
+    assert text.endswith(
+        f"Waiting for your approval:\n- #{approval_id} arc haru 2027-01-04"
+    )
 
 
 def test_status_text_fits_one_telegram_message():

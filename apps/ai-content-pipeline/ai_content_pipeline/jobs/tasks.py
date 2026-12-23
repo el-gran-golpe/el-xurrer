@@ -4,11 +4,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterator, Type, Union
+from typing import Callable, Iterator, Type, Union
 
 from loguru import logger
 
+from ai_content_pipeline.config import settings
 from ai_content_pipeline.domain.plans import WeekPlan
+from ai_content_pipeline.domain.story import Arc, determine_new_arc_start
 from ai_content_pipeline.domain.types import Platform, Profile
 from ai_content_pipeline.generation.publications_generator import (
     DirectoryManager,
@@ -17,6 +19,7 @@ from ai_content_pipeline.generation.publications_generator import (
 )
 from ai_content_pipeline.integrations.fanvue.publisher import FanvueAPIPublisher
 from ai_content_pipeline.integrations.meta.graph_api import MetaPublisher
+from ai_content_pipeline.jobs import approvals
 from ai_content_pipeline.jobs.generation_backend import GenerationBackend
 from ai_content_pipeline.jobs.queue import Job, Queue
 from ai_content_pipeline.jobs.store import JobEventKind, JobStatus, JobStore, JobType
@@ -166,9 +169,19 @@ def _group_key(profile: Profile, platform: Platform, planning_hash: str) -> str:
     return f"{profile.name}:{platform.value}:{planning_hash}"
 
 
-class ScheduleWaiting(Exception):
+class JobWaiting(Exception):
+    """Not a failure: the job cannot finish yet and goes back to `pending`
+    for a later run, with no failure recorded."""
+
+
+class ScheduleWaiting(JobWaiting):
     """A `schedule` job published every day already due; the remaining days
     of its week are still in the future, so a later run must finish it."""
+
+
+class StoryWaiting(JobWaiting):
+    """The arc covering a `story` job's week waits for a human approval
+    (`jobs/approvals.py`), so its chapter and plans are not written yet."""
 
 
 @contextmanager
@@ -176,8 +189,7 @@ def _running(store: JobStore, job_id: str) -> Iterator[None]:
     store.mark_running(job_id)
     try:
         yield
-    except ScheduleWaiting:
-        # Not a failure: the job only waits for future days.
+    except JobWaiting:
         store.mark_pending(job_id)
         raise
     except Exception as e:
@@ -360,6 +372,7 @@ async def run_story(
     repository: ProfileRepository,
     refresh_model_cache: bool = False,
     run_id: str,
+    llm_retry_after: timedelta | None = None,
 ) -> None:
     """
     The "story" step: for one profile+week, ensures the arc and chapter
@@ -372,6 +385,16 @@ async def run_story(
     nothing below it runs for this week (no `plan` jobs, no next-week
     `story` job) — same "a failed step blocks what depends on it" rule
     `run_plan` used to apply to `--weeks N` itself.
+
+    Arc approval (`STORY_APPROVAL_REQUIRED`, see `jobs/approvals.py`): an arc
+    generated here is held until a human approves it. Until then the job
+    goes back to `pending` with nothing below it written, and a later run
+    tries again; a rejected arc is generated again in the same slot and
+    asked again. The request is made before the arc is written, so an arc on
+    disk always has one, and taken back when the write fails
+    (`approvals.undone_unless_saved`). The arcs of the next
+    `STORY_APPROVAL_LEAD_WEEKS` weeks are generated and asked ahead, so the
+    answer can come before their weeks are due (`_ask_ahead`).
     """
     payload: StoryJob = job.payload
     profile, week = payload.profile, payload.week
@@ -381,7 +404,22 @@ async def run_story(
 
     try:
         with _running(store, job.id):
-            arc, arc_generated, arc_outcome = manager.ensure_arc(week)
+            with approvals.undone_unless_saved(store) as requests:
+                arc, arc_generated, arc_outcome = manager.ensure_arc(
+                    week, before_save=_approval_request(store, profile, requests)
+                )
+            if approvals.arc_rejected(store, profile.name, arc.start_week):
+                logger.info(
+                    "Arc {} {} was rejected; generating a new one",
+                    profile.name,
+                    arc.start_week,
+                )
+                with approvals.undone_unless_saved(store) as requests:
+                    arc, arc_generated, arc_outcome = manager.ensure_arc(
+                        week,
+                        force=True,
+                        before_save=_approval_request(store, profile, requests),
+                    )
             store.record_event(
                 run_id,
                 job.id,
@@ -401,6 +439,10 @@ async def run_story(
                     else {"start_week": arc.start_week}
                 ),
             )
+            if not approvals.arc_approved(store, profile.name, arc.start_week):
+                raise StoryWaiting(
+                    f"arc {profile.name} {arc.start_week} waits for approval"
+                )
 
             chapter, chapter_generated, chapter_outcome = manager.ensure_chapter(
                 arc, week
@@ -426,6 +468,9 @@ async def run_story(
                     else {"start_week": chapter.start_week}
                 ),
             )
+    except StoryWaiting as e:
+        logger.info("{} not planned yet: {}", job.id, e)
+        return
     except Exception as e:
         store.record_event(
             run_id,
@@ -479,6 +524,139 @@ async def run_story(
                 ),
             ),
         )
+
+    _ask_ahead(manager, store, repository, profile, week, run_id, llm_retry_after)
+
+
+def _approval_request(
+    store: JobStore, profile: Profile, requests: list[int]
+) -> Callable[[Arc], object] | None:
+    """What `ensure_arc` runs on a generated arc before writing it: ask for
+    its approval, when the gate is on, adding the request to `requests`
+    (`approvals.undone_unless_saved`, which takes it back if the write
+    fails)."""
+    if not settings.story_approval_required:
+        return None
+    return lambda arc: requests.append(
+        approvals.request_arc_approval(store, profile.name, arc)
+    )
+
+
+def _failed_within(store: JobStore, job_id: str, retry_after: timedelta | None) -> bool:
+    if retry_after is None:
+        return False
+    failed_at = store.last_event_at(job_id, [JobEventKind.STORY_FAILED])
+    return failed_at is not None and (
+        datetime.now(timezone.utc) - failed_at < retry_after
+    )
+
+
+def _ask_ahead(
+    manager: StoryManager,
+    store: JobStore,
+    repository: ProfileRepository,
+    profile: Profile,
+    week: str,
+    run_id: str,
+    llm_retry_after: timedelta | None,
+) -> None:
+    """
+    With the approval gate on, makes sure the arc covering each of the
+    `STORY_APPROVAL_LEAD_WEEKS` weeks after `week` exists and was asked
+    about, so its answer can come before that week has to be planned. Goes
+    week by week and stops at the first arc that is not approved yet: a new
+    arc builds on the one before it.
+    """
+    if not settings.story_approval_required:
+        return
+    start = date.fromisoformat(week)
+    for offset in range(1, settings.story_approval_lead_weeks + 1):
+        future = (start + timedelta(weeks=offset)).isoformat()
+        if not _ask_arc_ahead(
+            manager, store, repository, profile, future, run_id, llm_retry_after
+        ):
+            return
+
+
+def _ask_arc_ahead(
+    manager: StoryManager,
+    store: JobStore,
+    repository: ProfileRepository,
+    profile: Profile,
+    future: str,
+    run_id: str,
+    llm_retry_after: timedelta | None,
+) -> bool:
+    """
+    True when the arc covering `future` is approved. Otherwise generates it
+    when it is missing or rejected (asking for its approval) and returns
+    False. Its events are recorded under the `story` job id of that arc's
+    first week (no job row), so a failure is notified like any failed story
+    job, once per error until that week's story job writes its chapter.
+    Never raises: the week
+    being planned does not depend on it. A failure is tried again on a later
+    run, not before `llm_retry_after` (`jobs serve`); `jobs run` tries again
+    right away.
+    """
+    slot = future
+    try:
+        existing = repository.get_arc_covering(profile, future)
+        if existing is not None:
+            slot = existing.start_week
+            if approvals.arc_approved(store, profile.name, slot):
+                return True
+            if not approvals.arc_rejected(store, profile.name, slot):
+                return False  # still waiting for an answer
+        else:
+            slot = determine_new_arc_start(
+                repository.get_previous_arc(profile, before=future), future
+            )
+        job_id = story_job_id(profile, slot)
+        if _failed_within(store, job_id, llm_retry_after):
+            return False
+        with approvals.undone_unless_saved(store) as requests:
+            arc, _generated, outcome = manager.ensure_arc(
+                future,
+                force=existing is not None,
+                before_save=_approval_request(store, profile, requests),
+            )
+        store.record_event(
+            run_id,
+            job_id,
+            JobType.STORY,
+            profile.name,
+            None,
+            slot,
+            JobEventKind.ARC_DONE,
+            detail={"start_week": arc.start_week, "generated_ahead_for": future}
+            | (
+                {"model": outcome.model, "used_fallback": outcome.used_fallback}
+                if outcome is not None
+                else {}
+            ),
+        )
+    except Exception as e:
+        logger.warning(
+            "Could not prepare the arc covering {} for {}: {}: {}",
+            future,
+            profile.name,
+            type(e).__name__,
+            e,
+        )
+        try:
+            store.record_event(
+                run_id,
+                story_job_id(profile, slot),
+                JobType.STORY,
+                profile.name,
+                None,
+                slot,
+                JobEventKind.STORY_FAILED,
+                detail={"error": f"{type(e).__name__}: {e}"},
+            )
+        except Exception:
+            logger.exception("Could not record that failure either")
+    return False
 
 
 def _planned_images(

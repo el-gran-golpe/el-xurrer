@@ -30,6 +30,7 @@ every week succeeded — a failure partway through leaves nothing on disk,
 same as a single-call failure used to.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
@@ -587,12 +588,19 @@ class StoryManager:
     # ---------------- ensure (generate only if missing) ----------------
 
     def ensure_arc(
-        self, week: str, force: bool = False
+        self,
+        week: str,
+        force: bool = False,
+        before_save: Callable[[Arc], object] | None = None,
     ) -> tuple[Arc, bool, ArcOutcome | None]:
         """
         Returns `(arc, was_generated, outcome)`. `outcome` is `None` when the
         arc already existed and was simply reused — arcs are user-editable,
         so an existing file always wins unless `force=True`.
+
+        `before_save` runs on a generated arc before it is written; if it
+        raises, nothing is written. The jobs DAG uses it to ask for the
+        arc's approval first, so an arc on disk always has its request.
 
         A forced regeneration of an arc that already covers `week` keeps
         that arc's own `start_week` (the same slot), rather than treating
@@ -611,6 +619,8 @@ class StoryManager:
             previous = self.repository.get_previous_arc(self.profile, before=week)
             start_week = determine_new_arc_start(previous, week)
         arc, outcome = self.plan_arc(start_week, config.arc_weeks)
+        if before_save is not None:
+            before_save(arc)
         self.repository.save_arc(self.profile, arc)
         logger.success(
             "Arc for {} generated: {} (+{}w)", self.profile.name, start_week, arc.weeks

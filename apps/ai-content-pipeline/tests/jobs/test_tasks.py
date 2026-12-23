@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -16,7 +17,8 @@ from conftest import (
     write_persona,
 )
 from ai_content_pipeline.generation.publications_generator import ImageSpec
-from ai_content_pipeline.jobs import tasks
+from ai_content_pipeline.config import settings
+from ai_content_pipeline.jobs import approvals, tasks
 from ai_content_pipeline.jobs.queue import Job
 from ai_content_pipeline.jobs.store import JobStatus, JobType, PublicationStatus
 from ai_content_pipeline.llm.utils.utils import planning_week_start
@@ -1232,8 +1234,10 @@ class _GeneratingStoryManager:
         self.repository = repository
         _GeneratingStoryManager.instances.append(self)
 
-    def ensure_arc(self, week, force=False):
+    def ensure_arc(self, week, force=False, before_save=None):
         arc = _fake_arc(week)
+        if before_save is not None:
+            before_save(arc)
         return arc, True, _fake_arc_outcome(self.profile, week)
 
     def ensure_chapter(self, arc, week, force=False):
@@ -1248,7 +1252,7 @@ class _ReusingStoryManager:
         self.profile = profile
         self.repository = repository
 
-    def ensure_arc(self, week, force=False):
+    def ensure_arc(self, week, force=False, before_save=None):
         return _fake_arc(week), False, None
 
     def ensure_chapter(self, arc, week, force=False):
@@ -1259,7 +1263,7 @@ class _FailingArcStoryManager:
     def __init__(self, profile, repository, refresh_model_cache=False):
         pass
 
-    def ensure_arc(self, week, force=False):
+    def ensure_arc(self, week, force=False, before_save=None):
         raise ValueError("arc generation blew up")
 
     def ensure_chapter(self, arc, week, force=False):
@@ -1903,3 +1907,314 @@ def test_seed_publications_marks_every_fanvue_day_already_scheduled(profile, sto
     assert store.publication("haru", Platform.FANVUE, week, "day_2")["note"] == (
         "seeded"
     )
+
+
+# ---------------- arc approval gate ----------------
+
+
+@pytest.fixture
+def gate_on(monkeypatch):
+    monkeypatch.setattr(settings, "story_approval_required", True)
+    monkeypatch.setattr(settings, "story_approval_lead_weeks", 2)
+
+
+def _week(offset: int) -> str:
+    return (date.fromisoformat(WEEK) + timedelta(weeks=offset)).isoformat()
+
+
+class _RecordingStoryManager:
+    """Reuses the 12-week arc from `WEEK` the autouse fixture writes, unless
+    forced (a regeneration); the arc after it is generated."""
+
+    calls: list[tuple[str, bool]] = []
+    fail_ahead = False
+    fail_save = False
+    saved: list[str] = []
+
+    def __init__(self, profile, repository, refresh_model_cache=False):
+        self.profile = profile
+
+    def ensure_arc(self, week, force=False, before_save=None):
+        _RecordingStoryManager.calls.append((week, force))
+        if _RecordingStoryManager.fail_ahead and week >= _week(12):
+            raise ValueError("model said no")
+        if force or week >= _week(12):
+            start = WEEK if week < _week(12) else _week(12)
+            arc = _fake_arc(start)
+            if before_save is not None:
+                before_save(arc)
+            if _RecordingStoryManager.fail_save:
+                raise OSError("No space left on device")
+            _RecordingStoryManager.saved.append(arc.start_week)
+            return arc, True, _fake_arc_outcome(self.profile, week)
+        return _fake_arc(WEEK), False, None
+
+    def ensure_chapter(self, arc, week, force=False):
+        return make_chapter(week, weeks=4, arc_start_week=arc.start_week), False, None
+
+
+@pytest.fixture
+def recording_manager(monkeypatch):
+    _RecordingStoryManager.calls = []
+    _RecordingStoryManager.fail_ahead = False
+    _RecordingStoryManager.fail_save = False
+    _RecordingStoryManager.saved = []
+    monkeypatch.setattr(tasks, "StoryManager", _RecordingStoryManager)
+    return _RecordingStoryManager
+
+
+async def _story(profile, store, queue, week=WEEK, remaining_weeks=0, retry_after=None):
+    await tasks.run_story(
+        _story_job(profile, week=week, remaining_weeks=remaining_weeks),
+        store,
+        queue,
+        repository=repository_for(profile),
+        run_id="run1",
+        llm_retry_after=retry_after,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_generated_arc_holds_its_week_until_it_is_approved(
+    profile, store, monkeypatch, gate_on
+):
+    monkeypatch.setattr(tasks, "StoryManager", _GeneratingStoryManager)
+    queue = FakeQueue()
+
+    await _story(profile, store, queue, remaining_weeks=1)
+
+    (pending,) = store.pending_approvals()
+    assert (pending["kind"], pending["profile"], pending["subject"]) == (
+        "arc",
+        profile.name,
+        WEEK,
+    )
+    assert queue.enqueued == []  # no plans, no next week
+    assert store.status(tasks.story_job_id(profile, WEEK)) is JobStatus.PENDING
+    assert [e["kind"] for e in _events(store, JobType.STORY)] == ["arc_done"]
+
+    approvals.decide(store, pending["id"], approve=True, by="cli")
+    monkeypatch.setattr(tasks, "StoryManager", _ReusingStoryManager)
+    await _story(profile, store, queue, remaining_weeks=1)
+
+    assert len(queue.ids(JobType.PLAN)) == len(list(Platform))
+    assert queue.ids(JobType.STORY) == [
+        tasks.story_job_id(
+            profile, (date.fromisoformat(WEEK) + timedelta(weeks=1)).isoformat()
+        )
+    ]
+    assert store.status(tasks.story_job_id(profile, WEEK)) is JobStatus.DONE
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_arc_is_generated_again_and_asked_again(
+    profile, store, monkeypatch, gate_on, recording_manager
+):
+    first = approvals.request_arc_approval(store, profile.name, _fake_arc(WEEK))
+    approvals.decide(store, first, approve=False, by="telegram")
+    queue = FakeQueue()
+
+    await _story(profile, store, queue)
+
+    assert recording_manager.calls == [(WEEK, False), (WEEK, True)]
+    assert queue.enqueued == []
+    (pending,) = store.pending_approvals()
+    assert pending["id"] != first
+
+
+@pytest.mark.asyncio
+async def test_an_arc_nobody_was_asked_about_goes_through_the_gate(
+    profile, store, monkeypatch, gate_on
+):
+    monkeypatch.setattr(tasks, "StoryManager", _ReusingStoryManager)
+    queue = FakeQueue()
+
+    await _story(profile, store, queue)
+
+    assert len(queue.ids(JobType.PLAN)) == len(list(Platform))
+    assert store.pending_approvals() == []
+
+
+@pytest.mark.asyncio
+async def test_near_the_end_of_an_arc_the_next_one_is_generated_and_asked_ahead(
+    profile, store, gate_on, recording_manager
+):
+    """With STORY_APPROVAL_LEAD_WEEKS=2, planning one of the arc's last two
+    weeks also generates the next arc, so its approval is asked weeks before
+    its first week has to be planned. The current week is not held."""
+    next_week = _week(12)
+    queue = FakeQueue()
+
+    await _story(profile, store, queue, week=_week(10))
+
+    assert len(queue.ids(JobType.PLAN)) == len(list(Platform))
+    assert recording_manager.calls == [(_week(10), False), (next_week, False)]
+    (pending,) = store.pending_approvals()
+    assert pending["subject"] == next_week
+    ahead = [
+        e
+        for e in _events(store)
+        if e["job_id"] == tasks.story_job_id(profile, next_week)
+    ]
+    assert [e["kind"] for e in ahead] == ["arc_done"]
+
+
+@pytest.mark.asyncio
+async def test_the_next_arc_is_not_generated_while_the_current_one_has_weeks_left(
+    profile, store, gate_on, recording_manager
+):
+    queue = FakeQueue()
+
+    await _story(profile, store, queue, week=_week(9))
+
+    assert recording_manager.calls == [(_week(9), False)]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_next_arc_is_notified_and_retried_only_after_the_retry_wait(
+    profile, store, gate_on, recording_manager
+):
+    recording_manager.fail_ahead = True
+    next_week = _week(12)
+    queue = FakeQueue()
+
+    for _ in range(2):
+        await _story(
+            profile, store, queue, week=_week(11), retry_after=timedelta(hours=1)
+        )
+
+    assert len(queue.ids(JobType.PLAN)) == 2 * len(list(Platform))
+    assert recording_manager.calls.count((next_week, False)) == 1
+    failures = [e for e in _events(store) if e["kind"] == "story_failed"]
+    assert [e["job_id"] for e in failures] == [tasks.story_job_id(profile, next_week)]
+    assert store.status(tasks.story_job_id(profile, _week(11))) is JobStatus.DONE
+
+
+@pytest.mark.asyncio
+async def test_an_arc_whose_approval_request_fails_is_not_written(
+    profile, store, gate_on, recording_manager, monkeypatch
+):
+    """The approval is requested before the arc is written, so an arc on
+    disk always has its request: a failing request never leaves an arc that
+    the next run would reuse and take as approved."""
+    first = approvals.request_arc_approval(store, profile.name, _fake_arc(WEEK))
+    approvals.decide(store, first, approve=False, by="cli")
+
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(approvals, "request_arc_approval", locked)
+    queue = FakeQueue()
+
+    with pytest.raises(sqlite3.OperationalError):
+        await _story(profile, store, queue)
+
+    assert recording_manager.saved == []
+    assert queue.enqueued == []
+
+
+def _undone(store, kind: str, profile: str, subject: str) -> dict:
+    """The latest request of a slot, checked to be one the pipeline took back
+    because what it asked about was never saved: rejected by `pipeline`,
+    nothing waiting, and no notice left to send."""
+    latest = store.latest_approval(kind, profile, subject)
+    assert latest is not None
+    assert (latest["status"], latest["decided_by"]) == ("rejected", "pipeline")
+    assert store.pending_approvals() == []
+    assert store.unsent_notices() == []
+    return latest
+
+
+@pytest.mark.asyncio
+async def test_a_regenerated_arc_whose_save_fails_keeps_the_rejection(
+    profile, store, gate_on, recording_manager
+):
+    """The request is made before the arc is written; when the write then
+    fails, the request is taken back, so approving it could never release
+    the rejected arc still on disk."""
+    first = approvals.request_arc_approval(store, profile.name, _fake_arc(WEEK))
+    approvals.decide(store, first, approve=False, by="telegram")
+    recording_manager.fail_save = True
+    queue = FakeQueue()
+
+    with pytest.raises(OSError):
+        await _story(profile, store, queue)
+
+    assert recording_manager.calls == [(WEEK, False), (WEEK, True)]
+    assert recording_manager.saved == []
+    assert _undone(store, "arc", profile.name, WEEK)["id"] != first
+    assert approvals.arc_rejected(store, profile.name, WEEK)
+    assert queue.enqueued == []
+
+
+@pytest.mark.asyncio
+async def test_a_next_arc_whose_save_fails_is_not_left_waiting(
+    profile, store, gate_on, recording_manager
+):
+    recording_manager.fail_save = True
+    queue = FakeQueue()
+
+    await _story(profile, store, queue, week=_week(11))
+
+    assert recording_manager.calls == [(_week(11), False), (_week(12), False)]
+    _undone(store, "arc", profile.name, _week(12))
+    assert approvals.arc_rejected(store, profile.name, _week(12))
+    assert len(queue.ids(JobType.PLAN)) == len(list(Platform))
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_next_arc_is_generated_again_ahead(
+    profile, store, gate_on, recording_manager
+):
+    write_arc(profile, _week(12), weeks=12)
+    rejected = approvals.request_arc_approval(store, profile.name, _fake_arc(_week(12)))
+    approvals.decide(store, rejected, approve=False, by="telegram")
+    queue = FakeQueue()
+
+    await _story(profile, store, queue, week=_week(11))
+
+    assert recording_manager.calls == [(_week(11), False), (_week(12), True)]
+    (pending,) = store.pending_approvals()
+    assert pending["subject"] == _week(12) and pending["id"] != rejected
+
+
+@pytest.mark.asyncio
+async def test_a_next_arc_still_waiting_is_not_asked_again(
+    profile, store, gate_on, recording_manager
+):
+    write_arc(profile, _week(12), weeks=12)
+    waiting = approvals.request_arc_approval(store, profile.name, _fake_arc(_week(12)))
+    queue = FakeQueue()
+
+    await _story(profile, store, queue, week=_week(11))
+
+    assert recording_manager.calls == [(_week(11), False)]
+    assert [row["id"] for row in store.pending_approvals()] == [waiting]
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_next_arc_never_fails_the_week_being_planned(
+    profile, store, gate_on, recording_manager, monkeypatch
+):
+    queue = FakeQueue()
+    repository = repository_for(profile)
+
+    def broken(profile, week):
+        if week >= _week(12):
+            raise ValueError("bad arc file")
+        return _fake_arc(WEEK)
+
+    monkeypatch.setattr(repository, "get_arc_covering", broken)
+
+    await tasks.run_story(
+        _story_job(profile, week=_week(11)),
+        store,
+        queue,
+        repository=repository,
+        run_id="run1",
+    )
+
+    assert len(queue.ids(JobType.PLAN)) == len(list(Platform))
+    assert [e["kind"] for e in _events(store) if e["kind"] == "story_failed"] == [
+        "story_failed"
+    ]
