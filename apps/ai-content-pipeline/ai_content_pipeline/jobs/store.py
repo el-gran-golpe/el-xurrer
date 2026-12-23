@@ -1,7 +1,7 @@
 import json
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Collection
@@ -418,6 +418,118 @@ class JobStore:
 
     # ---------------- run lifecycle + events ----------------
 
+    # --- Notices outbox (Telegram), see `notices` in schema.sql ---
+
+    def add_notice(
+        self,
+        text: str,
+        dedup_key: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
+        created_at: str | None = None,
+    ) -> int | None:
+        """Queues a notice and returns its id, or None when `dedup_key` is
+        already taken (the same notice is already queued or sent)."""
+        cursor = self._conn.execute(
+            "INSERT OR IGNORE INTO notices (dedup_key, text, reply_markup, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                dedup_key,
+                text,
+                json.dumps(reply_markup) if reply_markup is not None else None,
+                created_at or _now(),
+            ),
+        )
+        self._conn.commit()
+        return cursor.lastrowid if cursor.rowcount else None
+
+    def release_notice_keys(self, prefix: str) -> None:
+        """Frees every dedup key starting with `prefix`, so the next notice
+        with one of those keys is sent again."""
+        self._conn.execute(
+            "UPDATE notices SET dedup_key = NULL WHERE dedup_key LIKE ? ESCAPE '\\'",
+            (_like_prefix(prefix),),
+        )
+        self._conn.commit()
+
+    def release_notice_key_if_taken(self, dedup_key: str) -> bool:
+        """Frees one exact dedup key and returns whether it was taken."""
+        cursor = self._conn.execute(
+            "UPDATE notices SET dedup_key = NULL WHERE dedup_key = ?", (dedup_key,)
+        )
+        self._conn.commit()
+        return cursor.rowcount > 0
+
+    def unsent_notices(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT id, text, reply_markup, created_at, attempts FROM notices "
+            "WHERE outcome IS NULL ORDER BY id LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [
+            {
+                "id": row[0],
+                "text": row[1],
+                "reply_markup": json.loads(row[2]) if row[2] else None,
+                "created_at": row[3],
+                "attempts": row[4],
+            }
+            for row in rows
+        ]
+
+    def mark_notice_sent(self, notice_id: int, message_id: int | None) -> None:
+        self._conn.execute(
+            "UPDATE notices SET outcome = 'sent', sent_at = ?, message_id = ?, "
+            "attempts = attempts + 1, error = NULL WHERE id = ?",
+            (_now(), message_id, notice_id),
+        )
+        self._conn.commit()
+
+    def mark_notice_failed(self, notice_id: int, error: str) -> None:
+        self._conn.execute(
+            "UPDATE notices SET attempts = attempts + 1, error = ? WHERE id = ?",
+            (error, notice_id),
+        )
+        self._conn.commit()
+
+    def mark_notice_rejected(self, notice_id: int, error: str) -> None:
+        """Telegram refused the notice for good: retrying cannot help, and
+        keeping it pending would hold back every newer notice. Its key is
+        released, like an expired one: the user never heard about it."""
+        self._conn.execute(
+            "UPDATE notices SET attempts = attempts + 1, error = ?, "
+            "outcome = 'rejected', dedup_key = NULL WHERE id = ?",
+            (error, notice_id),
+        )
+        self._conn.commit()
+
+    def expire_notices(self, older_than: timedelta) -> int:
+        """Gives up on unsent notices older than `older_than` (Telegram was
+        down for that long, or no bot is configured): sending them late
+        would only flood the chat with stale news. Their dedup keys are
+        released, so a problem the user never heard about is notified again
+        if it happens again."""
+        cutoff = (datetime.now(timezone.utc) - older_than).isoformat()
+        cursor = self._conn.execute(
+            "UPDATE notices SET outcome = 'expired', dedup_key = NULL "
+            "WHERE outcome IS NULL AND created_at < ?",
+            (cutoff,),
+        )
+        self._conn.commit()
+        return cursor.rowcount
+
+    def published_since(self, since: str) -> list[dict[str, Any]]:
+        """Days that reached `published` at or after `since` (an ISO UTC
+        timestamp), leaving out the ones recorded without a platform call."""
+        rows = self._conn.execute(
+            "SELECT profile, platform, week, day FROM publications "
+            "WHERE status = ? AND updated_at >= ? AND note IS NULL "
+            "ORDER BY week, day, profile, platform",
+            (PublicationStatus.PUBLISHED.value, since),
+        ).fetchall()
+        return [
+            {"profile": r[0], "platform": r[1], "week": r[2], "day": r[3]} for r in rows
+        ]
+
     def start_run(self, args: dict[str, Any]) -> str:
         """Records the start of one `jobs run` invocation and returns its id."""
         run_id = uuid.uuid4().hex[:12]
@@ -576,3 +688,8 @@ class JobStore:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _like_prefix(prefix: str) -> str:
+    escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return escaped + "%"

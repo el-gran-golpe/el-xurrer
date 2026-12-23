@@ -6,16 +6,20 @@ Drive) is faked; `_execute`'s own DAG is covered by tests/jobs/.
 """
 
 import asyncio
+import sqlite3
+import threading
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import typer
+from pydantic import SecretStr
 
 from ai_content_pipeline.cli.commands import jobs as jobs_cli
 from ai_content_pipeline.config import settings
 from ai_content_pipeline.domain.types import Platform
+from ai_content_pipeline.jobs import serve
 from ai_content_pipeline.jobs.queue import Job, Queue
 from ai_content_pipeline.jobs.serve import serve_loop, tick_lock
 from ai_content_pipeline.jobs.store import JobEventKind, JobStore, JobType
@@ -520,3 +524,258 @@ def test_a_stalled_tick_fails_its_running_jobs_before_the_process_exits(monkeypa
     assert [e["kind"] for e in events] == ["plan_failed"]
     assert failed_at is not None
     assert exits == [timedelta(hours=1)]
+
+
+# ---------------- Telegram notices ----------------
+
+
+def _notice_texts():
+    store = JobStore(_db())
+    try:
+        return [n["text"] for n in store.unsent_notices()]
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_every_pass_queues_its_notices(monkeypatch):
+    _wire_dag(monkeypatch)
+    recorded = []
+    monkeypatch.setattr(
+        jobs_cli,
+        "record_run_notices",
+        lambda store, run_id, since: recorded.append((run_id, since)),
+    )
+
+    run_id, _ = await jobs_cli._execute([_profile()], True, False, False, 1)
+
+    ((noticed_run, since),) = recorded
+    assert noticed_run == run_id
+    assert since <= JobStore(_db()).list_runs(1)[0]["started_at"]
+
+
+@pytest.mark.asyncio
+async def test_serve_mode_notifies_a_failing_meta_token(monkeypatch):
+    _wire_dag(monkeypatch)
+
+    await jobs_cli._execute([_profile()], True, False, False, 1, serve=True)
+
+    (text,) = _notice_texts()
+    assert "Meta token of haru is failing" in text
+
+
+def test_a_stalled_tick_queues_a_notice(monkeypatch):
+    monkeypatch.setattr(jobs_cli, "exit_for_restart", lambda idle: None)
+    JobStore(_db()).close()
+
+    jobs_cli.stall_handler(_db())(timedelta(hours=1))
+
+    (text,) = _notice_texts()
+    assert "no progress for 1:00:00" in text
+
+
+def test_no_bot_without_a_token_and_a_chat(monkeypatch):
+    monkeypatch.setattr(settings, "telegram_bot_token", None)
+    monkeypatch.setattr(settings, "telegram_chat_id", 42)
+    assert jobs_cli.telegram_bot_from_settings(_db()) is None
+
+    monkeypatch.setattr(settings, "telegram_bot_token", SecretStr("1:abc"))
+    monkeypatch.setattr(settings, "telegram_chat_id", None)
+    assert jobs_cli.telegram_bot_from_settings(_db()) is None
+
+
+def test_a_configured_bot_talks_to_the_configured_chat(monkeypatch):
+    monkeypatch.setattr(settings, "telegram_bot_token", SecretStr("1:abc"))
+    monkeypatch.setattr(settings, "telegram_chat_id", 42)
+
+    bot = jobs_cli.telegram_bot_from_settings(_db())
+
+    assert bot is not None
+    assert bot._chat_id == 42
+
+
+@pytest.mark.asyncio
+async def test_serve_announces_its_start_and_runs_the_bot_until_it_stops(monkeypatch):
+    events = []
+
+    class _Bot:
+        def start(self, stop):
+            events.append("start")
+            thread = threading.Thread(target=stop.wait)
+            thread.start()
+            return thread
+
+        def send_pending(self):
+            events.append("send_pending")
+
+    async def fake_tick(profiles, drive=None, stop=None):
+        events.append("tick")
+
+    class _Sync:
+        def pull(self, dest):
+            pass
+
+        def push(self, src):
+            pass
+
+    monkeypatch.setattr(jobs_cli, "serve_tick", fake_tick)
+    monkeypatch.setattr(jobs_cli, "get_gdrive_sync", lambda: _Sync())
+    monkeypatch.setattr(jobs_cli, "telegram_bot_from_settings", lambda db: _Bot())
+
+    await jobs_cli._serve([_profile()], max_ticks=1)
+
+    assert events == ["start", "tick", "send_pending"]
+    (text,) = _notice_texts()
+    assert text == "jobs serve started for 1 profile(s): haru"
+
+
+@pytest.mark.asyncio
+async def test_serve_leaves_the_notices_queued_while_the_bot_is_still_sending(
+    monkeypatch,
+):
+    sent = []
+
+    class _BusyThread:
+        def join(self, timeout=None):
+            pass
+
+        def is_alive(self):
+            return True
+
+    class _Bot:
+        def start(self, stop):
+            return _BusyThread()
+
+        def send_pending(self):
+            sent.append("send_pending")
+
+    async def fake_tick(profiles, drive=None, stop=None):
+        pass
+
+    class _Sync:
+        def pull(self, dest):
+            pass
+
+        def push(self, src):
+            pass
+
+    monkeypatch.setattr(jobs_cli, "serve_tick", fake_tick)
+    monkeypatch.setattr(jobs_cli, "get_gdrive_sync", lambda: _Sync())
+    monkeypatch.setattr(jobs_cli, "telegram_bot_from_settings", lambda db: _Bot())
+
+    await jobs_cli._serve([_profile()], max_ticks=1)
+
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_failing_tick_is_notified_once_until_a_tick_goes_through(
+    monkeypatch, report_dir
+):
+    async def broken_execute(profiles, **kwargs):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(jobs_cli, "_execute", broken_execute)
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            await jobs_cli.serve_tick([_profile()])
+    _wire_execute(monkeypatch, [JobEventKind.PLAN_REUSED])
+    await jobs_cli.serve_tick([_profile()])
+    monkeypatch.setattr(jobs_cli, "_execute", broken_execute)
+    with pytest.raises(RuntimeError):
+        await jobs_cli.serve_tick([_profile()])
+
+    texts = _notice_texts()
+    assert len(texts) == 2
+    assert all("RuntimeError: disk full" in text for text in texts)
+
+
+@pytest.mark.asyncio
+async def test_a_tick_whose_report_cannot_be_written_is_notified(
+    monkeypatch, report_dir
+):
+    _wire_execute(monkeypatch, [JobEventKind.PLAN_DONE])
+
+    def unwritable(rows, label):
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(jobs_cli, "_write_report", unwritable)
+
+    with pytest.raises(OSError):
+        await jobs_cli.serve_tick([_profile()])
+
+    (text,) = _notice_texts()
+    assert "OSError: read-only file system" in text
+
+
+@pytest.mark.asyncio
+async def test_a_tick_whose_drive_pull_fails_is_notified(monkeypatch, report_dir):
+    _wire_execute(monkeypatch, [JobEventKind.PLAN_DONE])
+
+    class _BrokenDrive(_RecordingDrive):
+        def before_tick(self) -> None:
+            raise ConnectionError("Drive unreachable")
+
+    with pytest.raises(ConnectionError):
+        await jobs_cli.serve_tick([_profile()], _BrokenDrive())
+
+    (text,) = _notice_texts()
+    assert "ConnectionError: Drive unreachable" in text
+
+
+@pytest.mark.asyncio
+async def test_a_meta_auth_notice_that_cannot_be_queued_does_not_stop_the_tick(
+    monkeypatch,
+):
+    _wire_dag(monkeypatch)
+
+    def locked(store, profiles, failing):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(jobs_cli, "record_meta_auth_notices", locked)
+
+    run_id, _ = await jobs_cli._execute([_profile()], True, False, False, 1, serve=True)
+
+    assert JobStore(_db()).list_runs(1)[0]["outcome"] != "failed"
+    assert run_id
+
+
+def test_only_one_process_sends_the_notices_of_a_jobs_db(tmp_path):
+    """Two `jobs serve` on the same jobs DB would both read the same unsent
+    notices and send them twice: only the first one gets the sender lock."""
+    db = tmp_path / "state.db"
+
+    with serve.notice_sender_lock(db) as first:
+        with serve.notice_sender_lock(db) as second:
+            assert (first, second) == (True, False)
+    with serve.notice_sender_lock(db) as again:
+        assert again is True
+
+
+@pytest.mark.asyncio
+async def test_a_second_serve_on_the_same_jobs_db_starts_no_bot(monkeypatch):
+    started = []
+
+    class _Bot:
+        def start(self, stop):
+            started.append("start")
+
+    async def fake_tick(profiles, drive=None, stop=None):
+        pass
+
+    class _Sync:
+        def pull(self, dest):
+            pass
+
+        def push(self, src):
+            pass
+
+    monkeypatch.setattr(jobs_cli, "serve_tick", fake_tick)
+    monkeypatch.setattr(jobs_cli, "get_gdrive_sync", lambda: _Sync())
+    monkeypatch.setattr(jobs_cli, "telegram_bot_from_settings", lambda db: _Bot())
+
+    with serve.notice_sender_lock(_db()) as first_serve_sends:
+        assert first_serve_sends
+        await jobs_cli._serve([_profile()], max_ticks=1)
+
+    assert started == []

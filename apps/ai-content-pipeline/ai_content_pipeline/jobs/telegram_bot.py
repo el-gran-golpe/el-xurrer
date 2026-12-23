@@ -1,0 +1,183 @@
+"""
+The Telegram side of `jobs serve`: a background thread that sends the
+`notices` outbox and answers the user's commands, by long polling the Bot
+API (no webhook, no open port). It only ever talks to one chat, the user's
+(`TELEGRAM_CHAT_ID`); messages from any other chat are ignored.
+
+It runs in its own thread with its own jobs DB connection, so a tick that
+blocks the event loop (a long ComfyUI call) never delays a notice or an
+answer, and Telegram being down never slows a tick: the tick only writes
+rows, and this thread sends them when it can.
+"""
+
+import threading
+from collections.abc import Callable
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any, Protocol
+
+from loguru import logger
+
+from ai_content_pipeline.integrations.telegram.bot_api import TelegramAPIError
+from ai_content_pipeline.jobs import notices
+from ai_content_pipeline.jobs.store import JobStore
+
+# An unsent notice older than this is dropped instead of sent late.
+NOTICE_MAX_AGE = timedelta(days=1)
+_MIN_BACKOFF_SECONDS = 5
+_MAX_BACKOFF_SECONDS = 300
+
+HELP_TEXT = (
+    "Commands:\n/estado - last run, failing jobs and the state of the coming weeks"
+)
+
+
+def _is_permanent(error: TelegramAPIError) -> bool:
+    """A 4xx other than a rejected token (401) or a rate limit (429): the
+    request itself is wrong, so sending it again fails again."""
+    return (
+        error.status is not None
+        and 400 <= error.status < 500
+        and (error.status not in (401, 429))
+    )
+
+
+class BotAPI(Protocol):
+    def get_updates(self, offset: int | None, timeout: int) -> list[dict[str, Any]]: ...
+
+    def send_message(
+        self, chat_id: int, text: str, reply_markup: dict[str, Any] | None = None
+    ) -> dict[str, Any]: ...
+
+
+Command = Callable[[JobStore], str]
+
+
+class TelegramBot:
+    def __init__(
+        self,
+        api: BotAPI,
+        chat_id: int,
+        db_path: Path,
+        poll_seconds: int = 30,
+        wait: Callable[[float], bool] | None = None,
+        today: Callable[[], date] = date.today,
+    ) -> None:
+        self._api = api
+        self._chat_id = chat_id
+        self._db_path = db_path
+        self._poll_seconds = poll_seconds
+        self._wait = wait
+        self._today = today
+        # Updates before the offset are confirmed to Telegram and never come
+        # back. It only moves past an update once it was answered, so an
+        # answer Telegram could not take is tried again next round; it
+        # starts unknown after a restart, so an update that was being
+        # handled when the process died is handled again. Every command is
+        # safe to repeat.
+        self._offset: int | None = None
+        self._commands: dict[str, Command] = {
+            "/estado": lambda store: notices.status_text(store, self._today()),
+        }
+
+    def add_command(self, name: str, handler: Command) -> None:
+        self._commands[name] = handler
+
+    def send_pending(self) -> None:
+        """Sends the queued notices, oldest first, stopping at the first one
+        Telegram refuses (it is tried again on the next round)."""
+        store = JobStore(self._db_path)
+        try:
+            self._send_notices(store)
+        finally:
+            store.close()
+
+    def run_once(self) -> None:
+        """One round: send the queued notices, then wait up to
+        `poll_seconds` for updates and handle them."""
+        store = JobStore(self._db_path)
+        try:
+            self._send_notices(store)
+            updates = self._api.get_updates(self._offset, timeout=self._poll_seconds)
+            for update in updates:
+                try:
+                    self._handle(store, update)
+                except TelegramAPIError as e:
+                    if not _is_permanent(e):
+                        raise
+                    logger.warning("Telegram refused an answer, skipping it: {}", e)
+                self._offset = int(update["update_id"]) + 1
+        finally:
+            store.close()
+
+    def _send_notices(self, store: JobStore) -> None:
+        store.expire_notices(older_than=NOTICE_MAX_AGE)
+        for notice in store.unsent_notices():
+            try:
+                result = self._api.send_message(
+                    self._chat_id, notice["text"], notice["reply_markup"]
+                )
+            except TelegramAPIError as e:
+                if e.status == 401:
+                    raise
+                if _is_permanent(e):
+                    store.mark_notice_rejected(notice["id"], str(e))
+                    logger.warning("Telegram refused notice {}: {}", notice["id"], e)
+                    continue
+                store.mark_notice_failed(notice["id"], str(e))
+                logger.warning("Telegram notice {} not sent yet: {}", notice["id"], e)
+                # Ends the round, so `run_forever` pauses before the retry
+                # even when polling would return at once.
+                raise
+            store.mark_notice_sent(notice["id"], (result or {}).get("message_id"))
+
+    def _handle(self, store: JobStore, update: dict[str, Any]) -> None:
+        message = update.get("message")
+        if not isinstance(message, dict):
+            return
+        chat_id = (message.get("chat") or {}).get("id")
+        if chat_id != self._chat_id:
+            logger.warning("Ignoring a Telegram message from chat {}", chat_id)
+            return
+        text = str(message.get("text") or "").strip()
+        command = text.split()[0].split("@")[0].lower() if text else ""
+        handler = self._commands.get(command)
+        try:
+            reply = handler(store) if handler is not None else HELP_TEXT
+        except Exception as e:
+            logger.exception("Telegram command {} failed", command)
+            reply = f"{command} failed: {type(e).__name__}"
+        self._api.send_message(self._chat_id, notices.fit_message(reply))
+
+    def run_forever(self, stop: threading.Event) -> None:
+        """Rounds until `stop` is set. A network error or a Telegram error
+        waits a growing pause and tries again; a rejected token (401) ends
+        the bot for good, because retrying cannot fix it."""
+        wait = self._wait or stop.wait
+        backoff: float = _MIN_BACKOFF_SECONDS
+        while not stop.is_set():
+            try:
+                self.run_once()
+                backoff = _MIN_BACKOFF_SECONDS
+                continue
+            except TelegramAPIError as e:
+                if e.status == 401:
+                    logger.error(
+                        "Telegram rejected the bot token; notices stay in the "
+                        "jobs DB until the service restarts with a valid one ({})",
+                        e,
+                    )
+                    return
+                logger.warning("Telegram unreachable, retrying in {}s: {}", backoff, e)
+            except Exception:
+                logger.exception("Telegram bot round failed; retrying in {}s", backoff)
+            if wait(backoff):
+                return
+            backoff = min(backoff * 2, _MAX_BACKOFF_SECONDS)
+
+    def start(self, stop: threading.Event) -> threading.Thread:
+        thread = threading.Thread(
+            target=self.run_forever, args=(stop,), name="telegram-bot", daemon=True
+        )
+        thread.start()
+        return thread
