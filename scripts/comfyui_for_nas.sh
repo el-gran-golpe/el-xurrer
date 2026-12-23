@@ -17,6 +17,9 @@
 # (el-xurrer-jobs) is how this script finds it:
 #   ssh nas 'cd /srv/apps/el-xurrer && docker compose up -d reconciler'
 #
+# With GPU_SESSION_ENABLED on the service, use scripts/gpu_session_agent.sh
+# instead: the service then decides when the GPU is borrowed and released.
+#
 # Usage: scripts/comfyui_for_nas.sh [--no-poweroff]
 # Env overrides: NAS_HOST, NAS_CONTAINER, COMFYUI_DIR, COMFY_PORT, POLL_SECONDS,
 #                STABLE_POLLS, POWEROFF_DELAY, COMFYUI_READY_TIMEOUT
