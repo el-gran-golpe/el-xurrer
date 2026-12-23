@@ -10,6 +10,7 @@ from ai_content_pipeline.domain.story import (
     ChapterBrief,
     ChapterWeekDays,
     StoryConfig,
+    WeekBrief,
     chapter_boundaries_for_week,
     determine_new_arc_start,
 )
@@ -133,9 +134,73 @@ def test_chapter_day_accepts_exactly_the_platform_set():
 # ---------------- Chapter ----------------
 
 
-def test_chapter_requires_exactly_weeks_times_7_days():
-    with pytest.raises(ValidationError, match="Expected 14 days"):
-        _chapter("2026-10-05", weeks=2, days=_chapter_days("2026-10-05", 1))
+def test_a_chapter_may_hold_only_its_first_weeks():
+    """With the approval gate on, a chapter grows a week at a time."""
+    chapter = _chapter("2026-10-05", weeks=3, days=_chapter_days("2026-10-05", 1))
+
+    assert chapter.written_weeks == 1
+    assert chapter.next_week == "2026-10-12"
+    assert chapter.has_week("2026-10-05")
+    assert not chapter.has_week("2026-10-12")
+    with pytest.raises(ValueError, match="1 written"):
+        chapter.week_slice("2026-10-12")
+
+
+def test_a_complete_chapter_has_no_next_week():
+    chapter = _chapter("2026-10-05", weeks=2)
+
+    assert chapter.next_week is None
+    assert chapter.has_week("2026-10-12")
+    assert not chapter.has_week("2026-09-28")
+
+
+@pytest.mark.parametrize("days", [0, 6, 15])
+def test_a_chapter_holds_whole_weeks_and_at_least_one(days):
+    all_days = _chapter_days("2026-10-05", 3)
+    with pytest.raises(ValidationError, match="Expected whole weeks"):
+        _chapter("2026-10-05", weeks=2, days=all_days[:days])
+
+
+def test_a_chapter_holds_no_more_weeks_than_it_has():
+    with pytest.raises(ValidationError, match="Expected whole weeks"):
+        _chapter("2026-10-05", weeks=1, days=_chapter_days("2026-10-05", 2))
+
+
+# ---------------- WeekBrief ----------------
+
+
+def _week_brief(**overrides) -> WeekBrief:
+    return WeekBrief.model_validate(
+        {
+            "arc_start_week": "2026-10-05",
+            "chapter_start_week": "2026-10-05",
+            "week": "2026-10-12",
+            "title": "t",
+            "goal": "g",
+            "conflict": "c",
+            "starting_point": "s",
+            "ending_point": "e",
+            "chapter_part": "p",
+            "summary": "sum",
+        }
+        | overrides
+    )
+
+
+def test_a_week_brief_round_trips():
+    brief = _week_brief()
+
+    assert WeekBrief.model_validate(brief.model_dump()) == brief
+
+
+def test_a_week_brief_week_is_a_monday():
+    with pytest.raises(ValidationError, match="Monday"):
+        _week_brief(week="2026-10-13")
+
+
+def test_a_week_brief_does_not_start_before_its_chapter():
+    with pytest.raises(ValidationError, match="must not start before"):
+        _week_brief(week="2026-09-28")
 
 
 def test_chapter_requires_days_contiguous_from_start_week():

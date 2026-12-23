@@ -9,7 +9,13 @@ from loguru import logger
 from pydantic import ValidationError
 
 from ai_content_pipeline.domain.plans import WeekPlan
-from ai_content_pipeline.domain.story import Arc, Chapter, ChapterBrief, StoryConfig
+from ai_content_pipeline.domain.story import (
+    Arc,
+    Chapter,
+    ChapterBrief,
+    StoryConfig,
+    WeekBrief,
+)
 from ai_content_pipeline.domain.types import Platform
 from ai_content_pipeline.domain.types import (
     PlatformInfo,
@@ -115,6 +121,18 @@ class ProfileRepository(Protocol):
 
     def save_chapter_brief(
         self, profile: Profile, brief: ChapterBrief, replace: bool = False
+    ) -> None: ...
+
+    def get_week_brief(self, profile: Profile, week: str) -> WeekBrief | None: ...
+
+    def week_brief_file_exists(self, profile: Profile, week: str) -> bool: ...
+
+    def get_week_briefs_of_chapter(
+        self, profile: Profile, chapter_start_week: str
+    ) -> list[WeekBrief]: ...
+
+    def save_week_brief(
+        self, profile: Profile, brief: WeekBrief, replace: bool = False
     ) -> None: ...
 
 
@@ -486,6 +504,9 @@ class FilesystemProfileRepository:
     def _chapter_briefs_dir(self, profile: Profile) -> Path:
         return self._story_dir(profile) / "chapter_briefs"
 
+    def _week_briefs_dir(self, profile: Profile) -> Path:
+        return self._story_dir(profile) / "week_briefs"
+
     def get_story_config(self, profile: Profile) -> StoryConfig:
         path = self._story_config_path(profile)
         if not path.is_file():
@@ -615,6 +636,69 @@ class FilesystemProfileRepository:
             raise FileExistsError(
                 f"Not overwriting {path}: it is not a readable chapter brief "
                 "for that week. Fix it or delete it."
+            )
+        path.write_text(
+            json.dumps(brief.model_dump(), indent=4, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    def _all_week_briefs(self, profile: Profile) -> list[WeekBrief]:
+        briefs_dir = self._week_briefs_dir(profile)
+        if not briefs_dir.is_dir():
+            return []
+        briefs: list[WeekBrief] = []
+        for path in sorted(briefs_dir.glob("*.json")):
+            try:
+                brief = WeekBrief.model_validate(json.loads(path.read_text("utf-8")))
+            except (json.JSONDecodeError, ValidationError, ValueError) as e:
+                logger.warning("Skipping unreadable week brief {}: {}", path, e)
+                continue
+            if brief.week != path.stem:
+                # Saving the brief of `path.stem` would refuse to overwrite
+                # this file, so it must not pass for another week's either.
+                logger.warning(
+                    "Skipping week brief {}: it is for week {}; rename it to {}.json",
+                    path,
+                    brief.week,
+                    brief.week,
+                )
+                continue
+            briefs.append(brief)
+        return briefs
+
+    def get_week_brief(self, profile: Profile, week: str) -> WeekBrief | None:
+        for brief in self._all_week_briefs(profile):
+            if brief.week == week:
+                return brief
+        return None
+
+    def week_brief_file_exists(self, profile: Profile, week: str) -> bool:
+        """Whether saving the brief of `week` would find a file in its place,
+        also one `get_week_brief` skips (unreadable, or for another week)."""
+        return (self._week_briefs_dir(profile) / f"{week}.json").exists()
+
+    def get_week_briefs_of_chapter(
+        self, profile: Profile, chapter_start_week: str
+    ) -> list[WeekBrief]:
+        """The week briefs of one chapter, in week order."""
+        return [
+            b
+            for b in self._all_week_briefs(profile)
+            if b.chapter_start_week == chapter_start_week
+        ]
+
+    def save_week_brief(
+        self, profile: Profile, brief: WeekBrief, replace: bool = False
+    ) -> None:
+        """Writes `brief` to `{week}.json`; same overwrite rule as
+        `save_chapter_brief`."""
+        briefs_dir = self._week_briefs_dir(profile)
+        briefs_dir.mkdir(parents=True, exist_ok=True)
+        path = briefs_dir / f"{brief.week}.json"
+        if path.exists() and not replace:
+            raise FileExistsError(
+                f"Not overwriting {path}: it is not a readable week brief for "
+                "that week. Fix it or delete it."
             )
         path.write_text(
             json.dumps(brief.model_dump(), indent=4, ensure_ascii=False),
