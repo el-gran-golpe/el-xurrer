@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from pydantic import Field, ValidationError
+from pydantic import Field, SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from ai_content_pipeline.domain.types import (
@@ -94,6 +94,20 @@ class Settings(BaseSettings):
         default=60,
         ge=1,
         validation_alias="SERVE_STALL_MINUTES",
+    )
+    # Telegram bot of `jobs serve` (notices and commands). Both unset: no
+    # bot, and the notices stay unsent in the jobs DB. The token comes from
+    # @BotFather; the chat id is the user's own chat with the bot, the only
+    # one it ever answers.
+    telegram_bot_token: SecretStr | None = Field(
+        default=None, validation_alias="TELEGRAM_BOT_TOKEN"
+    )
+    telegram_chat_id: int | None = Field(
+        default=None, validation_alias="TELEGRAM_CHAT_ID"
+    )
+    # Seconds each long poll waits for the user's next message or button.
+    telegram_poll_seconds: int = Field(
+        default=30, ge=1, le=50, validation_alias="TELEGRAM_POLL_SECONDS"
     )
     # `jobs serve`: minutes between two Google Drive pulls (it also pulls at
     # startup), so a hand edit made on Drive reaches the service within this

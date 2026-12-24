@@ -45,7 +45,24 @@ def tick_lock(db_path: Path) -> Iterator[bool]:
     Temporary: it goes away together with the manual commands that publish
     (`jobs run`), once `jobs serve` is the only publisher.
     """
-    path = lock_path(db_path)
+    with _try_flock(lock_path(db_path)) as acquired:
+        yield acquired
+
+
+@contextmanager
+def notice_sender_lock(db_path: Path) -> Iterator[bool]:
+    """
+    Same kind of lock as `tick_lock`, held by the Telegram bot of a `jobs
+    serve` for its whole life: two processes on the same jobs DB would both
+    read the same unsent notices and send them twice. Separate from the tick
+    lock, so a manual `jobs run` still runs while the service's bot sends.
+    """
+    with _try_flock(Path(db_path).parent / "notices.lock") as acquired:
+        yield acquired
+
+
+@contextmanager
+def _try_flock(path: Path) -> Iterator[bool]:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as handle:
         try:

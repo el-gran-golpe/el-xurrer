@@ -1,5 +1,7 @@
 import asyncio
+import contextlib
 import signal
+import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Optional
@@ -25,12 +27,21 @@ from ai_content_pipeline.jobs.generation_backend import (
     GenerationBackend,
     LocalComfyBackend,
 )
+from ai_content_pipeline.integrations.telegram.bot_api import TelegramBotAPI
+from ai_content_pipeline.jobs.notices import (
+    error_digest,
+    record_meta_auth_notices,
+    record_run_notices,
+    redact_secrets,
+)
 from ai_content_pipeline.jobs.queue import Job, Queue, StopFlag
 from ai_content_pipeline.jobs.drive_cadence import DriveCadence
+from ai_content_pipeline.jobs.telegram_bot import TelegramBot
 from ai_content_pipeline.jobs.serve import (
     StallWatchdog,
     StopSignal,
     exit_for_restart,
+    notice_sender_lock,
     serve_loop,
     tick_lock,
 )
@@ -325,6 +336,7 @@ async def _execute(
     logger.info("Jobs state: {}", db_path)
 
     store = JobStore(db_path)
+    since = datetime.now(timezone.utc).isoformat()
     run_id = store.start_run(
         {
             "profiles": [p.name for p in profiles],
@@ -338,6 +350,16 @@ async def _execute(
     )
     queue = Queue(stop=stop, on_progress=on_progress)
     try:
+        meta_unavailable: frozenset[str] = frozenset()
+        if serve and not skip_schedule:
+            meta_unavailable = meta_auth_failures(profiles)
+            try:
+                record_meta_auth_notices(
+                    store, [p.name for p in profiles], meta_unavailable
+                )
+            except Exception:
+                # Telling the user must never stop the work itself.
+                logger.exception("Could not queue the Meta auth notices")
         register_handlers(
             queue,
             store,
@@ -350,11 +372,7 @@ async def _execute(
             schedule_concurrency=max(1, len(profiles) * len(Platform) * weeks),
             run_id=run_id,
             skip_schedule=skip_schedule,
-            meta_unavailable=(
-                meta_auth_failures(profiles)
-                if serve and not skip_schedule
-                else frozenset()
-            ),
+            meta_unavailable=meta_unavailable,
             wait_for_upload_time=not serve,
             llm_retry_after=(
                 timedelta(minutes=settings.failed_llm_job_retry_minutes)
@@ -366,6 +384,10 @@ async def _execute(
         if serve:
             await enqueue_current_week_schedules(profiles, store, queue, date.today())
         await queue.run()
+        try:
+            record_run_notices(store, run_id, since)
+        except Exception:
+            logger.exception("Could not queue the notices of run {}", run_id)
         rows = report.build_run_rows(store.events_for_run(run_id))
         store.finish_run(run_id, "failed" if report.count_failures(rows) else "success")
         return run_id, rows
@@ -432,6 +454,43 @@ def _record_stall_failures(store: JobStore, job_ids: list[str], error: str) -> N
         )
 
 
+def _queue_tick_failure_notice(db_path: Path, error: Exception) -> None:
+    """A tick that raises is notified once per distinct error, until a tick
+    goes through again."""
+    text = f"{type(error).__name__}: {error}"
+    try:
+        store = JobStore(db_path)
+        try:
+            store.add_notice(
+                "A jobs serve tick failed; the next one retries.\n"
+                + redact_secrets(text)[:300],
+                dedup_key=f"tick_failed:{error_digest(text)}",
+            )
+        finally:
+            store.close()
+    except Exception:
+        logger.exception("Could not queue the tick failure notice")
+
+
+def telegram_bot_from_settings(db_path: Path) -> TelegramBot | None:
+    """The Telegram bot of `jobs serve`, or None when TELEGRAM_BOT_TOKEN or
+    TELEGRAM_CHAT_ID is not set (notices then stay unsent in the jobs DB)."""
+    token = settings.telegram_bot_token
+    chat_id = settings.telegram_chat_id
+    if token is None or chat_id is None:
+        logger.info(
+            "Telegram is off (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID to get "
+            "notices); notices stay in the jobs DB"
+        )
+        return None
+    return TelegramBot(
+        TelegramBotAPI(token.get_secret_value()),
+        chat_id,
+        db_path,
+        poll_seconds=settings.telegram_poll_seconds,
+    )
+
+
 def stall_handler(db_path: Path) -> Callable[[timedelta], None]:
     """
     What `StallWatchdog` does when a tick stops moving: marks the jobs
@@ -448,6 +507,10 @@ def stall_handler(db_path: Path) -> Callable[[timedelta], None]:
                 error = f"no progress for {idle}; jobs serve restarted"
                 failed = store.fail_running(error)
                 _record_stall_failures(store, failed, error)
+                store.add_notice(
+                    f"jobs serve made no progress for {idle} and restarts. "
+                    f"Marked failed: {', '.join(failed) or 'nothing was running'}"
+                )
             finally:
                 store.close()
             logger.error("Stalled jobs marked failed: {}", failed)
@@ -478,32 +541,52 @@ async def serve_tick(
         if not acquired:
             logger.info("jobs DB is locked by another jobs process; tick skipped")
             return
-        with StallWatchdog(
-            timedelta(minutes=settings.serve_stall_minutes),
-            on_stall=stall_handler(db_path),
-        ) as watchdog:
-            if drive is not None:
-                drive.before_tick()
-            try:
-                run_id, _rows = await _execute(
-                    profiles,
-                    use_initial_conditions=True,
-                    refresh_model_cache=False,
-                    skip_schedule=False,
-                    weeks=settings.serve_weeks_ahead,
-                    serve=True,
-                    stop=stop,
-                    on_progress=watchdog.beat,
-                )
-            finally:
-                # A failed tick may still have written an arc or chapter.
-                if drive is not None:
-                    drive.after_tick()
+        try:
+            await _tick(profiles, drive, stop, db_path)
+        except Exception as e:
+            # Whatever part of the tick failed: the pull, the pass, the push
+            # or the report.
+            _queue_tick_failure_notice(db_path, e)
+            raise
         store = JobStore(db_path)
         try:
-            events = store.events_for_run(run_id)
+            store.release_notice_keys("tick_failed:")
         finally:
             store.close()
+
+
+async def _tick(
+    profiles: list[Profile],
+    drive: DriveCadence | None,
+    stop: StopFlag | None,
+    db_path: Path,
+) -> None:
+    with StallWatchdog(
+        timedelta(minutes=settings.serve_stall_minutes),
+        on_stall=stall_handler(db_path),
+    ) as watchdog:
+        if drive is not None:
+            drive.before_tick()
+        try:
+            run_id, _rows = await _execute(
+                profiles,
+                use_initial_conditions=True,
+                refresh_model_cache=False,
+                skip_schedule=False,
+                weeks=settings.serve_weeks_ahead,
+                serve=True,
+                stop=stop,
+                on_progress=watchdog.beat,
+            )
+        finally:
+            # A failed tick may still have written an arc or chapter.
+            if drive is not None:
+                drive.after_tick()
+    store = JobStore(db_path)
+    try:
+        events = store.events_for_run(run_id)
+    finally:
+        store.close()
     if all(JobEventKind(e["kind"]) in ROUTINE_EVENT_KINDS for e in events):
         logger.info("Tick {}: nothing new", run_id)
         return
@@ -644,9 +727,49 @@ async def _serve_until_stopped(
         RESOURCES_DIR,
         timedelta(minutes=settings.drive_pull_interval_minutes),
     )
-    await serve_loop(
-        lambda: serve_tick(profiles, drive, stop), interval, stop, max_ticks
-    )
+    db_path = Path(settings.jobs_db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    sender_lock = contextlib.ExitStack()
+    bot = telegram_bot_from_settings(db_path)
+    if bot is not None and not sender_lock.enter_context(notice_sender_lock(db_path)):
+        logger.warning(
+            "Another jobs serve already sends the notices of this jobs DB; "
+            "this one sends none"
+        )
+        bot = None
+    bot_stop = threading.Event()
+    bot_thread = bot.start(bot_stop) if bot is not None else None
+    store = JobStore(db_path)
+    try:
+        # Also how a restart after a crash, a reboot or a stall shows up.
+        store.add_notice(
+            f"jobs serve started for {len(profiles)} profile(s): "
+            + ", ".join(p.name for p in profiles)
+        )
+    finally:
+        store.close()
+    try:
+        await serve_loop(
+            lambda: serve_tick(profiles, drive, stop), interval, stop, max_ticks
+        )
+    finally:
+        bot_stop.set()
+        if bot is not None and bot_thread is not None:
+            # The thread may be in a long poll; then send what the last tick
+            # queued, so a shutdown does not hold it back until next start.
+            await asyncio.to_thread(
+                bot_thread.join, settings.telegram_poll_seconds + 15
+            )
+            if bot_thread.is_alive():
+                # Still sending: a second sender would read the same rows
+                # and send them twice. What is left goes out on next start.
+                logger.warning("Telegram bot still busy; leaving its notices queued")
+            else:
+                try:
+                    bot.send_pending()
+                except Exception as e:
+                    logger.warning("Could not send the last notices: {}", e)
+        sender_lock.close()
     logger.info("jobs serve stopped")
 
 
@@ -663,7 +786,9 @@ def serve() -> None:
     A failing tick is logged and the next one runs anyway; a tick in which
     no job starts or ends for SERVE_STALL_MINUTES (default 60) exits the
     process so the container restarts it. SIGTERM/Ctrl+C stop it once the
-    jobs in progress finish.
+    jobs in progress finish. With TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID
+    set, it sends failures, publications and restarts to that chat and
+    answers /estado there.
     """
     profiles = resolve_profiles([], None)
     if not profiles:

@@ -112,3 +112,30 @@ CREATE TABLE IF NOT EXISTS publications (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (profile, platform, week, day)
 );
+
+-- Outbox of the messages `jobs serve` sends to Telegram (jobs/notices.py
+-- writes them, jobs/telegram_bot.py sends them). A run only inserts rows,
+-- so it never waits for Telegram, and a notice written while Telegram is
+-- unreachable is sent later. `dedup_key` makes a repeated failure a single
+-- notice: inserting a key that is already taken does nothing, and the key is
+-- released (set to NULL, the row is kept) once the job recovers, so its
+-- next failure is notified again, or when the notice expires unsent or
+-- Telegram refuses it, so a problem the user never heard about is notified
+-- when it happens again.
+-- `message_id` is what Telegram returned, kept to edit or delete the
+-- message later.
+CREATE TABLE IF NOT EXISTS notices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dedup_key TEXT UNIQUE,
+    text TEXT NOT NULL,
+    -- Inline keyboard as Bot API JSON, NULL for a plain message.
+    reply_markup TEXT,
+    created_at TEXT NOT NULL,
+    sent_at TEXT,
+    message_id INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    -- 'sent', 'expired' (too old to be worth sending), 'rejected' (Telegram
+    -- refused it for good, e.g. a malformed message) or NULL while pending.
+    outcome TEXT CHECK (outcome IS NULL OR outcome IN ('sent', 'expired', 'rejected'))
+);
