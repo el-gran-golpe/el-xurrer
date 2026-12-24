@@ -86,6 +86,7 @@ pythonpath = [
     "shared/fanvue-api-client",
 ]
 testpaths = [
+    ".github/scripts",
     "apps/ai-content-pipeline/tests",
     "apps/fanvue-fastapi/tests",
     "shared/fanvue-api-client/tests",

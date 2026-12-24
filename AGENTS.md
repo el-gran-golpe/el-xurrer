@@ -63,6 +63,7 @@ Read the guide for an area before working on it; they are part of these instruct
 - `docs/agents/model-router.md` — `ModelRouter`, LLM providers, key rotation, model cache, exclusion/fallback, JSON validation. Read before changing anything under `llm/` or adding a provider.
 - `docs/agents/platform-integrations.md` — Meta/Instagram and Fanvue API sources, auth and Page tokens, media staging, publishing and scheduling behavior, retries and timeouts. Read before changing publishing, auth, or either platform's integration.
 - `docs/agents/coding-and-tests.md` — coding standards and test layout/rules (including the `_no_external_network` fixture). Read before writing or changing code or tests.
+- `docs/agents/pull-requests.md` — PR conventions, CI checks, CodeRabbit reviews and merge restrictions. Read before pushing, opening, updating, reviewing or merging a PR, or modifying `.github/` or `.coderabbit.yaml`.
 - `docs/story-dag.md` — Mermaid diagram of the story -> plan flow. Keep it in sync with `docs/agents/jobs-dag.md`.
 - `docs/meta-instagram-page-token-runbook.md` — human Meta account/Page/token setup runbook.
 
