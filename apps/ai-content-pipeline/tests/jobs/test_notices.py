@@ -300,3 +300,27 @@ def test_status_text_lists_the_images_open_to_a_veto(tmp_path):
         f"Going ahead unless you veto them:\n- #{veto} image haru "
         "meta 2027-01-04/day_1/pic.jpeg (until "
     ) in text
+
+
+def test_a_partial_replan_is_a_recovery_of_its_plan():
+    store = _store()
+    run_id = store.start_run({})
+    _fail(store, run_id)
+    notices.record_run_notices(store, run_id, since="2000-01-01")
+    run_id = store.start_run({})
+    store.record_event(
+        run_id,
+        PLAN,
+        JobType.PLAN,
+        "haru",
+        Platform.META,
+        "2026-12-28",
+        JobEventKind.PLAN_PARTIAL,
+        {"kept_days": [1], "replanned_days": [2, 3, 4, 5, 6, 7]},
+    )
+    notices.record_run_notices(store, run_id, since="2000-01-01")
+    run_id = store.start_run({})
+    _fail(store, run_id)
+    notices.record_run_notices(store, run_id, since="2000-01-01")
+
+    assert len(_texts(store)) == 2

@@ -410,3 +410,28 @@ def test_build_run_rows_names_each_step_of_a_chapter_written_week_by_week(stage,
     )
 
     assert [row.story for row in rows] == [label]
+
+
+def test_build_run_rows_plan_partial_names_the_kept_and_replanned_days():
+    events = [
+        _event(
+            kind="plan_partial",
+            detail={
+                "attempt": 1,
+                "max_attempts": 5,
+                "model": "deepseek/chat",
+                "used_fallback": False,
+                "pinned_corrections": 0,
+                "kept_days": [1, 2, 3],
+                "replanned_days": [4, 5, 6, 7],
+            },
+        )
+    ]
+
+    (row,) = report.build_run_rows(events)
+
+    assert row.outcome == report.OUTCOME_PARTIAL
+    assert row.planning_detail == (
+        "attempt 1/5, model deepseek/chat, fallback: no, pinned: 0, "
+        "kept days 1, 2, 3, re-planned days 4, 5, 6, 7"
+    )

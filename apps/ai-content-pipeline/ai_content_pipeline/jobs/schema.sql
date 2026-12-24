@@ -115,6 +115,10 @@ CREATE TABLE IF NOT EXISTS publications (
     attempts INTEGER NOT NULL DEFAULT 0,
     error TEXT,
     note TEXT,
+    -- For an `outdated` day, when the post it already has goes out (UTC ISO).
+    -- Once that is less than `FANVUE_EDIT_MARGIN` away, the post is out as it
+    -- was: it is no longer updated, and the day counts as published again.
+    goes_out_at TEXT,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (profile, platform, week, day)
 );

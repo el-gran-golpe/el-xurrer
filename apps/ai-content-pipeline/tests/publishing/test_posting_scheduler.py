@@ -412,12 +412,14 @@ def fanvue_updates(monkeypatch):
     return SimpleNamespace(calls=calls, errors=errors)
 
 
-def _fanvue_week(tmp_path, store: JobStore) -> SimpleNamespace:
+def _fanvue_week(
+    tmp_path, store: JobStore, goes_out_at: datetime | None = None
+) -> SimpleNamespace:
     outputs = tmp_path / "outputs"
     _write_week(outputs, WEEK, ["2099-01-01T18:00:00Z", "2099-01-02T18:00:00Z"])
     store.mark_publishing("haru", Platform.FANVUE, WEEK, "day_1")
     store.mark_published("haru", Platform.FANVUE, WEEK, "day_1", "fv-1")
-    store.mark_outdated("haru", Platform.FANVUE, WEEK, "day_1")
+    store.mark_outdated("haru", Platform.FANVUE, WEEK, "day_1", goes_out_at)
     return SimpleNamespace(
         name="haru",
         platform_info={Platform.FANVUE: SimpleNamespace(outputs_path=outputs)},
@@ -454,6 +456,68 @@ async def test_a_replanned_fanvue_day_updates_its_post_instead_of_creating_one(
         2,
     )
     assert store.published_days("haru", Platform.FANVUE, WEEK) == {"day_1", "day_2"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("minutes_ahead", [-60, 30], ids=["out", "about_to_go_out"])
+async def test_a_replanned_fanvue_day_whose_old_post_went_out_is_left_as_it_is(
+    tmp_path, fanvue_updates, minutes_ahead
+):
+    """Only a post still scheduled is updated. One whose time came while its
+    replacement was being made (or is less than `FANVUE_EDIT_MARGIN` away,
+    uploading the new media takes a while) is out as it was: it is neither
+    edited nor joined by a second post, and its day counts as published."""
+    store = JobStore(":memory:")
+    profile = _fanvue_week(
+        tmp_path,
+        store,
+        goes_out_at=datetime.now(timezone.utc) + timedelta(minutes=minutes_ahead),
+    )
+
+    await _schedule_fanvue(profile, store)
+
+    assert fanvue_updates.calls == []
+    assert FakeFanvueClient.calls == ["caption 2"]
+    row = store.publication("haru", Platform.FANVUE, WEEK, "day_1")
+    assert (row["status"], row["platform_post_id"]) == ("published", "fv-1")
+    assert row["goes_out_at"] is not None  # what keeps it out of later re-plans
+    assert store.published_days("haru", Platform.FANVUE, WEEK) == {"day_1", "day_2"}
+
+
+@pytest.mark.asyncio
+async def test_a_hold_that_answers_false_holds_nothing(tmp_path):
+    """`holds` answers why a day waits, or nothing; a `False` is nothing too."""
+    store = JobStore(":memory:")
+    profile = _fanvue_week(tmp_path, store)
+
+    await PostingScheduler(
+        template_profiles=[profile],
+        platform_name=Platform.FANVUE,
+        publisher=FakeFanvueClient,
+        weeks={WEEK},
+        holds=lambda day_folder: False,
+    ).upload()
+
+    assert FakeFanvueClient.calls == ["caption 1", "caption 2"]
+
+
+@pytest.mark.asyncio
+async def test_a_replanned_fanvue_day_whose_old_post_is_still_ahead_is_updated(
+    tmp_path, fanvue_updates
+):
+    store = JobStore(":memory:")
+    profile = _fanvue_week(
+        tmp_path, store, goes_out_at=datetime.now(timezone.utc) + timedelta(hours=3)
+    )
+
+    await _schedule_fanvue(profile, store)
+
+    assert [call[0] for call in fanvue_updates.calls] == ["fv-1"]
+    assert FakeFanvueClient.calls == ["caption 2"]
+    # The post now goes out at the day's new time, which a later re-plan reads
+    # from the day folder: the old one would freeze the day for nothing.
+    row = store.publication("haru", Platform.FANVUE, WEEK, "day_1")
+    assert (row["status"], row["goes_out_at"]) == ("published", None)
 
 
 @pytest.mark.asyncio
@@ -510,9 +574,12 @@ async def test_a_past_due_replanned_fanvue_day_is_updated_without_a_publish_time
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("publish_at", ["2099-01-01T18:00:00Z", None])
 async def test_update_fanvue_publication_uploads_new_media_then_patches_the_post(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, publish_at
 ):
+    """With no publish time (the day's new time has passed) the post goes
+    out now, as a new post would, instead of keeping its old time."""
     from ai_content_pipeline.config import settings
     from ai_content_pipeline.publishing import posting_scheduler
 
@@ -542,7 +609,7 @@ async def test_update_fanvue_publication_uploads_new_media_then_patches_the_post
         "fv-1",
         [tmp_path / "a.jpeg", tmp_path / "b.jpeg"],
         "new caption",
-        "2099-01-01T18:00:00Z",
+        publish_at,
     )
 
     assert result == {"uuid": "fv-1"}
@@ -554,6 +621,7 @@ async def test_update_fanvue_publication_uploads_new_media_then_patches_the_post
             "token": "token",
             "text": "new caption",
             "media_uuids": ["m-a", "m-b"],
-            "publish_at": "2099-01-01T18:00:00Z",
+            "publish_at": publish_at,
+            "publish_now": publish_at is None,
         }
     ]

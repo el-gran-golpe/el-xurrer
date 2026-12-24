@@ -19,6 +19,8 @@ _NOTICE_COLUMNS_ADDED = {
 }
 # Approval columns added after the table was first created.
 _APPROVAL_COLUMNS_ADDED = {"veto_until": "TEXT"}
+# Publication columns added after the table was first created.
+_PUBLICATION_COLUMNS_ADDED = {"goes_out_at": "TEXT"}
 # Tables whose CHECK constraint gained a value after they first shipped: the
 # newest value (a DB whose table lacks it is rebuilt, see `_prepare_schema`)
 # and the columns copied across.
@@ -189,6 +191,7 @@ class JobStore:
                 raise
         self._add_missing_columns("notices", _NOTICE_COLUMNS_ADDED)
         self._add_missing_columns("approvals", _APPROVAL_COLUMNS_ADDED)
+        self._add_missing_columns("publications", _PUBLICATION_COLUMNS_ADDED)
 
     def _add_missing_columns(self, table: str, columns: dict[str, str]) -> None:
         """Adds to an existing `table` the nullable `columns` (name -> SQL
@@ -366,8 +369,8 @@ class JobStore:
         self, profile: str, platform: Platform, week: str, day: str
     ) -> dict[str, Any] | None:
         row = self._conn.execute(
-            "SELECT status, platform_post_id, attempts, error, note, updated_at "
-            "FROM publications "
+            "SELECT status, platform_post_id, attempts, error, note, updated_at, "
+            "goes_out_at FROM publications "
             "WHERE profile = ? AND platform = ? AND week = ? AND day = ?",
             (profile, platform.value, week, day),
         ).fetchone()
@@ -380,6 +383,7 @@ class JobStore:
             "error": row[3],
             "note": row[4],
             "updated_at": row[5],
+            "goes_out_at": row[6],
         }
 
     def publication_status(
@@ -418,7 +422,11 @@ class JobStore:
         day: str,
         platform_post_id: str | None = None,
         note: str | None = None,
+        forget_goes_out_at: bool = False,
     ) -> None:
+        """`forget_goes_out_at` drops the time an outdated day's old post went
+        out at: once its update reached the platform, the post goes out at
+        the day's own time."""
         self._upsert_publication(
             profile,
             platform,
@@ -427,6 +435,7 @@ class JobStore:
             PublicationStatus.PUBLISHED,
             platform_post_id=platform_post_id,
             note=note,
+            forget_goes_out_at=forget_goes_out_at,
         )
 
     def mark_publication_failed(
@@ -437,7 +446,12 @@ class JobStore:
         )
 
     def mark_outdated(
-        self, profile: str, platform: Platform, week: str, day: str
+        self,
+        profile: str,
+        platform: Platform,
+        week: str,
+        day: str,
+        goes_out_at: datetime | None = None,
     ) -> bool:
         """
         A re-plan replaced a day already on the platform: it leaves
@@ -445,13 +459,17 @@ class JobStore:
         post id, so `PostingScheduler` updates that post instead of creating a
         second one. Only a `published` day with a post id changes (one
         recorded without an id cannot be updated); returns whether it did.
+        `goes_out_at` is when that post goes out (see `schema.sql`).
         """
         cursor = self._conn.execute(
-            "UPDATE publications SET status = ?, updated_at = ? "
+            "UPDATE publications SET status = ?, goes_out_at = ?, updated_at = ? "
             "WHERE profile = ? AND platform = ? AND week = ? AND day = ? "
             "AND status = ? AND platform_post_id IS NOT NULL",
             (
                 PublicationStatus.OUTDATED.value,
+                goes_out_at.astimezone(timezone.utc).isoformat()
+                if goes_out_at is not None
+                else None,
                 _now(),
                 profile,
                 platform.value,
@@ -475,6 +493,7 @@ class JobStore:
         error: str | None = None,
         note: str | None = None,
         attempts_increment: int = 0,
+        forget_goes_out_at: bool = False,
     ) -> None:
         # `platform_post_id`/`note` are kept when a later write has none
         # (COALESCE), `error` always reflects the latest write.
@@ -488,6 +507,7 @@ class JobStore:
             "attempts = attempts + excluded.attempts, "
             "error = excluded.error, "
             "note = COALESCE(excluded.note, note), "
+            "goes_out_at = CASE WHEN ? THEN NULL ELSE goes_out_at END, "
             "updated_at = excluded.updated_at",
             (
                 profile,
@@ -500,6 +520,7 @@ class JobStore:
                 error,
                 note,
                 _now(),
+                forget_goes_out_at,
             ),
         )
         self._conn.commit()

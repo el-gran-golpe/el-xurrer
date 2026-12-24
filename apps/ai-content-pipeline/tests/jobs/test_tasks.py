@@ -25,6 +25,7 @@ from ai_content_pipeline.generation.publications_generator import ImageSpec
 from pydantic import SecretStr
 
 from ai_content_pipeline.config import settings
+from ai_content_pipeline.publishing.posting_scheduler import read_upload_time
 from ai_content_pipeline.jobs import approvals, tasks
 from ai_content_pipeline.llm.review import ReviewStatus, Verdict
 from ai_content_pipeline.jobs.queue import Job
@@ -487,9 +488,10 @@ async def test_frozen_week_is_not_replanned_even_if_its_hash_changed(
     profile, store, monkeypatch
 ):
     """
-    A `plan` job already `done` whose week's Monday has already arrived
-    must never be re-planned, even though something that would normally
-    trigger a replan (the chapter slice) changed.
+    A `plan` job already `done` whose week's Monday has already arrived and
+    whose every day is published must never be re-planned, even though
+    something that would normally trigger a replan (the chapter slice)
+    changed: no day of it can change any more.
     """
     past_week = (planning_week_start(date.today()) - timedelta(weeks=2)).isoformat()
     write_chapter(profile, past_week, weeks=1, situation="original situation")
@@ -504,6 +506,8 @@ async def test_frozen_week_is_not_replanned_even_if_its_hash_changed(
         run_id="run1",
     )
     assert len(calls) == 1
+    store.mark_published(profile.name, Platform.META, past_week, "day_1", "ig-1")
+    store.mark_publishing(profile.name, Platform.META, past_week, "day_2")
 
     write_chapter(profile, past_week, weeks=1, situation="a changed situation")
     queue = FakeQueue()
@@ -3184,6 +3188,55 @@ async def test_a_rejected_image_is_generated_again_and_asked_about_again(
 
 
 @pytest.mark.asyncio
+async def test_a_held_day_says_whether_it_waits_for_a_human_or_for_its_images(
+    profile, store
+):
+    from loguru import logger
+
+    messages: list[str] = []
+    sink = logger.add(lambda m: messages.append(m.record["message"]), level="INFO")
+    FakeMetaPublisher.captions = []
+    _write_days(profile, Platform.META, WEEK, 3)
+    store.create(
+        f"generate_image:haru:meta:{WEEK}/day_2/tea_0.jpeg",
+        JobType.GENERATE_IMAGE,
+        profile.name,
+        Platform.META,
+    )
+    held = tasks._publications_dir(profile, Platform.META) / WEEK / "day_3" / "pic.jpeg"
+    approvals.request_image_approval(
+        store, profile.name, Platform.META, WEEK, held, "A run", "Doubtful."
+    )
+    job = _schedule_job(profile)
+    store.create(job.id, JobType.SCHEDULE, profile.name, Platform.META)
+
+    try:
+        await tasks.run_schedule(
+            job,
+            store,
+            publisher=FakeMetaPublisher,
+            run_id="run1",
+            wait_for_upload_time=False,
+        )
+    finally:
+        logger.remove(sink)
+
+    assert FakeMetaPublisher.captions == ["caption 1"]
+    assert (
+        f"[{Platform.META}] haru {WEEK}/day_3 waits for an image approval; "
+        "not publishing it yet"
+    ) in messages
+    assert (
+        f"[{Platform.META}] haru {WEEK}/day_2 waits for its images; "
+        "not publishing it yet"
+    ) in messages
+    assert any(
+        m.endswith("day_3 wait for an image approval; day_2 wait for their images")
+        for m in messages
+    ), messages
+
+
+@pytest.mark.asyncio
 async def test_a_day_with_a_held_image_waits_and_goes_out_once_approved(profile, store):
     FakeMetaPublisher.captions = []
     _write_days(profile, Platform.META, WEEK, 2)
@@ -3247,6 +3300,51 @@ async def test_the_week_in_progress_gets_a_rejected_image_again_through_its_plan
         tasks.plan_job_id(profile, Platform.META, THIS_MONDAY)
     ]
     # Only the rejected image's day is held: the other due days still go out.
+    assert queue.ids(JobType.SCHEDULE) == [schedule_id]
+
+
+@pytest.mark.asyncio
+async def test_the_week_in_progress_gets_its_missing_images_through_its_plan(
+    profile, store
+):
+    """A re-plan of the week in progress fans out the new images, but only
+    the plan's fan-out enqueues them: when they are not generated in that
+    run (ComfyUI down), later runs must enqueue the plan again, or the days
+    waiting for them never go out."""
+    _write_days(profile, Platform.META, THIS_MONDAY, 2)
+    store.create(
+        f"generate_image:haru:meta:{THIS_MONDAY}/day_2/tea_0.jpeg",
+        JobType.GENERATE_IMAGE,
+        profile.name,
+        Platform.META,
+    )
+    schedule_id = tasks.schedule_job_id(profile, Platform.META, THIS_MONDAY)
+    store.create(schedule_id, JobType.SCHEDULE, profile.name, Platform.META, "plan-a")
+    queue = FakeQueue()
+
+    await tasks.enqueue_current_week_schedules([profile], store, queue, WEDNESDAY)
+
+    assert queue.ids(JobType.PLAN) == [
+        tasks.plan_job_id(profile, Platform.META, THIS_MONDAY)
+    ]
+    assert queue.ids(JobType.SCHEDULE) == [schedule_id]
+
+
+@pytest.mark.asyncio
+async def test_the_week_in_progress_with_every_image_done_gets_only_its_schedule(
+    profile, store
+):
+    _write_days(profile, Platform.META, THIS_MONDAY, 1)
+    image_id = f"generate_image:haru:meta:{THIS_MONDAY}/day_1/pic_0.jpeg"
+    store.create(image_id, JobType.GENERATE_IMAGE, profile.name, Platform.META)
+    store.mark_done(image_id)
+    schedule_id = tasks.schedule_job_id(profile, Platform.META, THIS_MONDAY)
+    store.create(schedule_id, JobType.SCHEDULE, profile.name, Platform.META, "plan-a")
+    queue = FakeQueue()
+
+    await tasks.enqueue_current_week_schedules([profile], store, queue, WEDNESDAY)
+
+    assert queue.ids(JobType.PLAN) == []
     assert queue.ids(JobType.SCHEDULE) == [schedule_id]
 
 
@@ -3967,11 +4065,12 @@ async def _plan_past_week(profile, store, calls, week) -> None:
 
 @pytest.mark.parametrize("published", [False, True])
 @pytest.mark.asyncio
-async def test_a_started_week_whose_days_were_replaced_is_planned_again_until_it_publishes(
+async def test_a_started_week_whose_days_were_replaced_is_planned_again_from_them(
     profile, store, monkeypatch, published
 ):
     """Its posts were held while the new days waited (`run_schedule`), so
-    nothing came from the old plan; once a day is out, it is frozen."""
+    nothing came from the old plan and the whole week is planned again from
+    the new days; a day already out is kept as it is."""
     past_week = (planning_week_start(date.today()) - timedelta(weeks=2)).isoformat()
     write_chapter(profile, past_week, weeks=1, situation="original situation")
     calls: list = []
@@ -3992,11 +4091,9 @@ async def test_a_started_week_whose_days_were_replaced_is_planned_again_until_it
 
     await _plan_past_week(profile, store, calls, past_week)
 
-    assert len(calls) == (1 if published else 2)
-    # Planned from the new days, the week is frozen again.
-    write_chapter(profile, past_week, weeks=1, situation="an unrelated edit")
-    await _plan_past_week(profile, store, calls, past_week)
-    assert len(calls) == (1 if published else 2)
+    assert len(calls) == 2
+    old_day_1 = WeekPlan.from_planning_dict({past_week: PLANNING_DAYS}).days[0]
+    assert (calls[1].get("kept_days") or []) == ([old_day_1] if published else [])
 
 
 @pytest.mark.parametrize("published", [False, True])
@@ -4031,3 +4128,467 @@ async def test_a_failed_fanvue_upload_reopens_its_plan_and_days_vetoes_unless_a_
 
     reopened = [row["id"] for row in store.open_vetoes()]
     assert reopened == ([] if published else [plan_veto, days_veto])
+
+
+# ---------------- a started week is planned again for the days that can change ----------------
+
+STARTED = (planning_week_start(date.today()) - timedelta(weeks=2)).isoformat()
+
+REPLANNED_DAYS = [
+    {
+        "day": 1,
+        "posts": [
+            {
+                "title": "Rewritten",
+                "caption": "never used: day 1 is out",
+                "upload_time": "2026-09-01T10:00:00Z",
+                "images": [{"image_description": "something else"}],
+            }
+        ],
+    },
+    {
+        "day": 2,
+        "posts": [
+            {
+                "title": "Tea",
+                "caption": "steep",
+                "upload_time": "2026-09-02T10:00:00Z",
+                "images": [{"image_description": "a cup of tea"}],
+            }
+        ],
+    },
+]
+
+
+def _day(day: int, title: str, upload_time: str) -> dict:
+    return {
+        "day": day,
+        "posts": [
+            {
+                "title": title,
+                "caption": title.lower(),
+                "upload_time": upload_time,
+                "images": [{"image_description": f"a picture of {title}"}],
+            }
+        ],
+    }
+
+
+def _keeping_manager(monkeypatch, profile, calls, days, review=None) -> None:
+    """A fake `PlanningManager` that, like the real one, saves the kept days
+    it is given as they are and `days` for every other day."""
+
+    class _Manager:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def plan(self) -> list[PlanOutcome]:
+            calls.append(self.kwargs)
+            week = self.kwargs["target_week"].isoformat()
+            kept = {day.day: day for day in self.kwargs.get("kept_days") or []}
+            plan = WeekPlan.from_planning_dict({week: days})
+            plan.days = sorted(
+                [*kept.values(), *(d for d in plan.days if d.day not in kept)],
+                key=lambda d: d.day,
+            )
+            outcome = dataclasses.replace(_fake_outcome(profile, week), review=review)
+            if self.kwargs.get("before_save") is not None:
+                self.kwargs["before_save"](plan, outcome)
+            repository_for(profile).save_week_plan(
+                profile, self.kwargs["platform_name"], plan
+            )
+            return [outcome]
+
+    monkeypatch.setattr(tasks, "PlanningManager", _Manager)
+
+
+async def _plan_started(profile, store, queue, platform=Platform.META, week=STARTED):
+    await tasks.run_plan(
+        Job(
+            id=tasks.plan_job_id(profile, platform, week),
+            payload=tasks.ProfileJob(profile=profile, platform=platform, week=week),
+        ),
+        store,
+        queue,
+        use_initial_conditions=True,
+        repository=repository_for(profile),
+        run_id="run1",
+    )
+
+
+def _images_generated(store, queue) -> None:
+    """Stands in for the generation of every image the fan-out enqueued."""
+    for job_type, job in queue.enqueued:
+        if job_type == JobType.GENERATE_IMAGE.value:
+            job.payload.output_path.write_bytes(b"generated")
+            store.mark_done(job.id)
+
+
+def _folder(profile, platform, day, week=STARTED) -> Path:
+    return tasks._publications_dir(profile, platform) / week / f"day_{day}"
+
+
+@pytest.mark.asyncio
+async def test_a_started_meta_week_is_planned_again_only_for_its_unpublished_days(
+    profile, store, monkeypatch
+):
+    write_chapter(profile, STARTED, weeks=1, situation="original situation")
+    calls: list = []
+    _keeping_manager(monkeypatch, profile, calls, PLANNING_DAYS)
+    first = FakeQueue()
+    await _plan_started(profile, store, first)
+    _images_generated(store, first)
+    store.mark_published(profile.name, Platform.META, STARTED, "day_1", "ig-1")
+    day_1 = _folder(profile, Platform.META, 1)
+    (day_1 / "captions.txt").write_text("edited by hand", encoding="utf-8")
+    day_1_before = {p.name: p.read_bytes() for p in day_1.iterdir()}
+    write_chapter(profile, STARTED, weeks=1, situation="a changed situation")
+    _keeping_manager(monkeypatch, profile, calls, REPLANNED_DAYS)
+    queue = FakeQueue()
+
+    await _plan_started(profile, store, queue)
+
+    old_day_1 = WeekPlan.from_planning_dict({STARTED: PLANNING_DAYS}).days[0]
+    assert calls[1]["kept_days"] == [old_day_1]
+    saved = repository_for(profile).get_week_plan(profile, Platform.META, STARTED)
+    assert saved.days[0] == old_day_1
+    assert saved.days[1].posts[0].title == "Tea"
+    # Day 1's folder is never touched; day 2 is rewritten and regenerated.
+    assert {p.name: p.read_bytes() for p in day_1.iterdir()} == day_1_before
+    day_2 = _folder(profile, Platform.META, 2)
+    assert (day_2 / "captions.txt").read_text(encoding="utf-8") == "steep"
+    assert list(day_2.glob("*.jpeg")) == []
+    assert queue.ids(JobType.GENERATE_IMAGE) == [
+        f"generate_image:haru:meta:{STARTED}/day_2/tea_0.jpeg"
+    ]
+    for name in ("beach-day_0.jpeg", "beach-day_1.jpeg"):
+        image_job = f"generate_image:haru:meta:{STARTED}/day_1/{name}"
+        assert store.status(image_job) is JobStatus.DONE
+    plan_events = _events(store, JobType.PLAN)
+    assert [e["kind"] for e in plan_events] == ["plan_done", "plan_partial"]
+    assert plan_events[1]["detail"]["kept_days"] == [1]
+    assert plan_events[1]["detail"]["replanned_days"] == [2]
+    assert plan_events[1]["detail"]["model"] == "openrouter/fake-model"
+    assert store.publication_status(profile.name, Platform.META, STARTED, "day_1") is (
+        PublicationStatus.PUBLISHED
+    )
+    # Once its new image exists, the week's schedule runs again.
+    ((_, image_job_to_run),) = [
+        item for item in queue.enqueued if item[0] == JobType.GENERATE_IMAGE.value
+    ]
+    await tasks.run_generate_image(
+        image_job_to_run, store, queue, FakeBackend(), "run1"
+    )
+    assert queue.ids(JobType.SCHEDULE) == [
+        tasks.schedule_job_id(profile, Platform.META, STARTED)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_started_fanvue_week_keeps_the_days_out_or_due_and_updates_the_rest(
+    profile, store, monkeypatch
+):
+    soon = (datetime.now(timezone.utc) + timedelta(minutes=30)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    later = "2999-01-01T10:00:00Z"
+    days = [
+        _day(1, "Past", "2000-01-01T10:00:00Z"),
+        _day(2, "Soon", soon),
+        _day(3, "Later", later),
+        _day(4, "Seeded", later),
+        _day(5, "Failed", later),
+    ]
+    write_chapter(profile, STARTED, weeks=1, situation="original situation")
+    calls: list = []
+    _keeping_manager(monkeypatch, profile, calls, days)
+    first = FakeQueue()
+    await _plan_started(profile, store, first, Platform.FANVUE)
+    _images_generated(store, first)
+    week = (profile.name, Platform.FANVUE, STARTED)
+    for day in (1, 2, 3):
+        store.mark_published(*week, f"day_{day}", f"fv-{day}")
+    store.mark_published(*week, "day_4", note="seeded")  # its post id is unknown
+    store.mark_publication_failed(*week, "day_5", "fanvue is down")
+    write_chapter(profile, STARTED, weeks=1, situation="a changed situation")
+    _keeping_manager(
+        monkeypatch,
+        profile,
+        calls,
+        [_day(n, f"New {n}", later) for n in range(1, 6)],
+    )
+
+    await _plan_started(profile, store, FakeQueue(), Platform.FANVUE)
+
+    assert [day.day for day in calls[1]["kept_days"]] == [1, 2, 4]
+    (partial,) = [
+        e for e in _events(store, JobType.PLAN) if e["kind"] == "plan_partial"
+    ]
+    assert partial["detail"]["kept_days"] == [1, 2, 4]
+    assert partial["detail"]["replanned_days"] == [3, 5]
+    statuses = {day: store.publication(*week, f"day_{day}") for day in (1, 2, 3, 4, 5)}
+    assert {day: row["status"] for day, row in statuses.items()} == {
+        1: "published",
+        2: "published",
+        3: "outdated",
+        4: "published",
+        5: "failed",
+    }
+    assert statuses[3]["platform_post_id"] == "fv-3"
+    assert store.published_days(*week) == {"day_1", "day_2", "day_4"}
+
+
+@pytest.mark.asyncio
+async def test_replanning_a_week_already_sent_to_fanvue_updates_its_posts(
+    profile, store, monkeypatch
+):
+    """A week that has not started yet is planned again whole, as before; its
+    days already scheduled on Fanvue get their posts updated, not skipped."""
+    write_chapter(profile, WEEK, weeks=1, situation="original situation")
+    calls: list = []
+    _keeping_manager(monkeypatch, profile, calls, PLANNING_DAYS)
+    await _plan_started(profile, store, FakeQueue(), Platform.FANVUE, week=WEEK)
+    store.mark_published(profile.name, Platform.FANVUE, WEEK, "day_1", "fv-1")
+    day_1 = tasks._publications_dir(profile, Platform.FANVUE) / WEEK / "day_1"
+    old_post_time = read_upload_time(day_1)
+    write_chapter(profile, WEEK, weeks=1, situation="a changed situation")
+
+    await _plan_started(profile, store, FakeQueue(), Platform.FANVUE, week=WEEK)
+
+    assert len(calls) == 2
+    assert not calls[1].get("kept_days")
+    assert [e["kind"] for e in _events(store, JobType.PLAN)] == [
+        "plan_done",
+        "plan_done",
+    ]
+    row = store.publication(profile.name, Platform.FANVUE, WEEK, "day_1")
+    assert (row["status"], row["platform_post_id"]) == ("outdated", "fv-1")
+    # When the existing post goes out, read before the fan-out rewrote it.
+    assert datetime.fromisoformat(row["goes_out_at"]) == old_post_time.astimezone(
+        timezone.utc
+    )
+
+
+def test_a_fanvue_day_whose_old_post_went_out_before_its_replacement_is_kept(
+    profile, store
+):
+    """A day whose old post went out before its replacement was ready keeps
+    the new content in its folder, with a later time than the post's: a
+    later re-plan keeps it by the post's time, so that post is never edited.
+    A day whose post is still ahead is planned again."""
+    now = datetime.now(timezone.utc)
+    _write_days(profile, Platform.FANVUE, WEEK, 2, upload_time="2099-01-01T18:00:00Z")
+    for day, post in (("day_1", "fv-1"), ("day_2", "fv-2")):
+        store.mark_published(profile.name, Platform.FANVUE, WEEK, day, post)
+    store.mark_outdated(
+        profile.name, Platform.FANVUE, WEEK, "day_1", now - timedelta(hours=2)
+    )
+    store.mark_published(profile.name, Platform.FANVUE, WEEK, "day_1", "fv-1")
+    store.mark_outdated(
+        profile.name, Platform.FANVUE, WEEK, "day_2", now + timedelta(days=2)
+    )
+    store.mark_published(profile.name, Platform.FANVUE, WEEK, "day_2", "fv-2")
+
+    kept = tasks.kept_days(store, profile, Platform.FANVUE, WEEK, [1, 2], now)
+
+    assert kept == {1}
+
+
+def test_a_fanvue_day_still_outdated_whose_old_post_went_out_is_kept(profile, store):
+    """Re-planned twice before its schedule ran: its old post went out
+    meanwhile, so it is out, though the schedule has not recorded it yet."""
+    now = datetime.now(timezone.utc)
+    _write_days(profile, Platform.FANVUE, WEEK, 2, upload_time="2099-01-01T18:00:00Z")
+    for day, post in (("day_1", "fv-1"), ("day_2", "fv-2")):
+        store.mark_published(profile.name, Platform.FANVUE, WEEK, day, post)
+    store.mark_outdated(
+        profile.name, Platform.FANVUE, WEEK, "day_1", now - timedelta(hours=2)
+    )
+    store.mark_outdated(
+        profile.name, Platform.FANVUE, WEEK, "day_2", now + timedelta(days=2)
+    )
+
+    kept = tasks.kept_days(store, profile, Platform.FANVUE, WEEK, [1, 2], now)
+
+    assert kept == {1}
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_partial_plan_is_planned_again_around_the_same_days(
+    profile, store, monkeypatch
+):
+    """A plan a human rejected is planned again, but the days of it already
+    published stay: they are out."""
+    write_chapter(profile, STARTED, weeks=1, situation="original situation")
+    calls: list = []
+    _keeping_manager(monkeypatch, profile, calls, PLANNING_DAYS)
+    first = FakeQueue()
+    await _plan_started(profile, store, first)
+    _images_generated(store, first)
+    store.mark_published(profile.name, Platform.META, STARTED, "day_1", "ig-1")
+    write_chapter(profile, STARTED, weeks=1, situation="a changed situation")
+    _keeping_manager(monkeypatch, profile, calls, REPLANNED_DAYS, review="Doubtful.")
+    await _plan_started(profile, store, FakeQueue())
+    (pending,) = store.pending_approvals()
+    approvals.decide(store, pending["id"], approve=False, by="cli")
+    _keeping_manager(monkeypatch, profile, calls, REPLANNED_DAYS)
+
+    await _plan_started(profile, store, FakeQueue())
+
+    old_day_1 = WeekPlan.from_planning_dict({STARTED: PLANNING_DAYS}).days[0]
+    assert len(calls) == 3
+    assert calls[2]["kept_days"] == [old_day_1]
+    (asked_again,) = store.pending_approvals()
+    assert asked_again["subject"] == f"meta {STARTED}"
+
+
+@pytest.mark.asyncio
+async def test_a_day_whose_images_are_still_being_generated_is_not_published(
+    profile, store
+):
+    """After a re-plan, a week in progress keeps publishing its other days
+    while a re-planned day's new images are generated; that day waits."""
+    FakeMetaPublisher.captions = []
+    _write_days(profile, Platform.META, WEEK, 2)
+    store.create(
+        f"generate_image:haru:meta:{WEEK}/day_2/tea_0.jpeg",
+        JobType.GENERATE_IMAGE,
+        profile.name,
+        Platform.META,
+    )
+    job = _schedule_job(profile)
+    store.create(job.id, JobType.SCHEDULE, profile.name, Platform.META)
+
+    await tasks.run_schedule(
+        job,
+        store,
+        publisher=FakeMetaPublisher,
+        run_id="run1",
+        wait_for_upload_time=False,
+    )
+
+    assert FakeMetaPublisher.captions == ["caption 1"]
+    assert store.status(job.id) is JobStatus.PENDING
+    assert _events(store, JobType.SCHEDULE) == []
+
+
+@pytest.mark.asyncio
+async def test_a_replan_forgets_the_unfinished_jobs_of_images_it_drops(
+    profile, store, monkeypatch
+):
+    """An image a re-plan renames before it was generated leaves no job
+    behind: nothing would ever generate it, and it would keep holding its
+    day and asking for the GPU."""
+    write_chapter(profile, WEEK, weeks=1, situation="original situation")
+    _keeping_manager(monkeypatch, profile, [], PLANNING_DAYS)
+    first = FakeQueue()
+    await _plan_started(profile, store, first, week=WEEK)
+    store.mark_failed(first.ids(JobType.GENERATE_IMAGE)[0], "ComfyUI is down")
+    write_chapter(profile, WEEK, weeks=1, situation="a changed situation")
+    _keeping_manager(monkeypatch, profile, [], REPLANNED_DAYS)
+    second = FakeQueue()
+
+    await _plan_started(profile, store, second, week=WEEK)
+
+    assert set(first.ids(JobType.GENERATE_IMAGE)).isdisjoint(
+        second.ids(JobType.GENERATE_IMAGE)
+    )
+    assert store.unfinished_jobs(f"generate_image:haru:meta:{WEEK}/") == sorted(
+        second.ids(JobType.GENERATE_IMAGE)
+    )
+
+
+@pytest.mark.asyncio
+async def test_only_the_images_the_current_plan_calls_for_hold_a_day(
+    profile, store, monkeypatch
+):
+    """A re-plan that renames an image leaves the old image's job unfinished
+    for good: nothing generates an image no plan calls for. It must not hold
+    its day; an image of the current plan still to generate does."""
+    FakeMetaPublisher.captions = []
+    write_chapter(profile, STARTED, weeks=1, situation="original situation")
+    _keeping_manager(monkeypatch, profile, [], PLANNING_DAYS)
+    queue = FakeQueue()
+    await _plan_started(profile, store, queue)
+    _images_generated(store, queue)
+    (day_2_image,) = [
+        job
+        for job_type, job in queue.enqueued
+        if job_type == JobType.GENERATE_IMAGE.value
+        and job.payload.output_path.parent.name == "day_2"
+    ]
+    store.mark_failed(day_2_image.id, "ComfyUI is down")
+    store.create(
+        f"generate_image:haru:meta:{STARTED}/day_1/an_old_title_0.jpeg",
+        JobType.GENERATE_IMAGE,
+        profile.name,
+        Platform.META,
+    )
+    job = Job(
+        id=tasks.schedule_job_id(profile, Platform.META, STARTED),
+        payload=tasks.ProfileJob(profile=profile, platform=Platform.META, week=STARTED),
+    )
+    store.create(job.id, JobType.SCHEDULE, profile.name, Platform.META)
+
+    await tasks.run_schedule(
+        job,
+        store,
+        publisher=FakeMetaPublisher,
+        run_id="run1",
+        wait_for_upload_time=False,
+        repository=repository_for(profile),
+    )
+
+    assert store.published_days(profile.name, Platform.META, STARTED) == {"day_1"}
+    assert store.status(job.id) is JobStatus.PENDING
+
+
+@pytest.mark.parametrize("left", [JobStatus.FAILED, JobStatus.RUNNING])
+@pytest.mark.asyncio
+async def test_a_partial_replan_that_failed_or_was_cut_off_still_keeps_its_days(
+    profile, store, monkeypatch, left
+):
+    """The retry of a re-plan that failed (or whose process died) finds its
+    job not `done`; the days already out are still kept."""
+    write_chapter(profile, STARTED, weeks=1, situation="original situation")
+    calls: list = []
+    _keeping_manager(monkeypatch, profile, calls, PLANNING_DAYS)
+    first = FakeQueue()
+    await _plan_started(profile, store, first)
+    _images_generated(store, first)
+    store.mark_published(profile.name, Platform.META, STARTED, "day_1", "ig-1")
+    write_chapter(profile, STARTED, weeks=1, situation="a changed situation")
+    job_id = tasks.plan_job_id(profile, Platform.META, STARTED)
+    store.create(job_id, JobType.PLAN, profile.name, Platform.META, "new inputs")
+    store.mark_running(job_id)
+    if left is JobStatus.FAILED:
+        store.mark_failed(job_id, "PlanningFailedError: every attempt failed")
+    _keeping_manager(monkeypatch, profile, calls, REPLANNED_DAYS)
+
+    await _plan_started(profile, store, FakeQueue())
+
+    old_day_1 = WeekPlan.from_planning_dict({STARTED: PLANNING_DAYS}).days[0]
+    assert calls[1]["kept_days"] == [old_day_1]
+    assert store.status(job_id) is JobStatus.DONE
+
+
+@pytest.mark.asyncio
+async def test_a_started_week_left_failed_with_every_day_out_is_frozen_and_done(
+    profile, store, monkeypatch
+):
+    write_chapter(profile, STARTED, weeks=1, situation="original situation")
+    calls: list = []
+    _keeping_manager(monkeypatch, profile, calls, PLANNING_DAYS)
+    first = FakeQueue()
+    await _plan_started(profile, store, first)
+    _images_generated(store, first)
+    for day in ("day_1", "day_2"):
+        store.mark_published(profile.name, Platform.META, STARTED, day, "ig")
+    job_id = tasks.plan_job_id(profile, Platform.META, STARTED)
+    store.mark_failed(job_id, "PlanningFailedError: every attempt failed")
+
+    await _plan_started(profile, store, FakeQueue())
+
+    assert len(calls) == 1
+    assert store.status(job_id) is JobStatus.DONE
+    assert _events(store, JobType.PLAN)[-1]["kind"] == "plan_frozen"

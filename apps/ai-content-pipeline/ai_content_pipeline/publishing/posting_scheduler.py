@@ -1,6 +1,6 @@
 import asyncio
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import (
     Any,
@@ -55,6 +55,7 @@ class PublicationStore(Protocol):
         day: str,
         platform_post_id: str | None = None,
         note: str | None = None,
+        forget_goes_out_at: bool = False,
     ) -> None: ...
 
     def mark_publication_failed(
@@ -84,6 +85,10 @@ def _error_message(err: Exception) -> str:
 
 
 FANVUE_UPLOAD_MAX_ATTEMPTS = 3
+# A Fanvue post this close to going out (or already out) is never edited:
+# uploading a day's new media takes a while, and once out, a post stays as
+# it was published.
+FANVUE_EDIT_MARGIN = timedelta(minutes=60)
 FANVUE_UPLOAD_RETRY_BACKOFF_SECONDS = 5.0
 
 
@@ -97,8 +102,9 @@ async def update_fanvue_publication(
     """
     Puts a re-planned day into the Fanvue post it already has: uploads its
     images as new media, then `PATCH`es the post's text, media (which replace
-    the old ones) and publish time (`None` keeps the post's own, for a day
-    whose time has passed). Raises `PostNotFoundError` when the post no
+    the old ones) and publish time (`None`, for a day whose new time has
+    passed, publishes it now, as a new post would be). Raises
+    `PostNotFoundError` when the post no
     longer exists. Returns the updated post.
     """
     access_token = await client.token_manager.ensure_valid_token()
@@ -113,6 +119,7 @@ async def update_fanvue_publication(
         text=caption,
         media_uuids=media_uuids,
         publish_at=publish_at,
+        publish_now=publish_at is None,
     )
 
 
@@ -228,7 +235,7 @@ class PostingScheduler:
         weeks: Collection[str] | None = None,
         job_store: PublicationStore | None = None,
         wait_for_upload_time: bool = True,
-        holds: Callable[[Path], bool] | None = None,
+        holds: Callable[[Path], str | None] | None = None,
     ):
         self.platform_name = platform_name
         self.template_profiles = template_profiles
@@ -253,7 +260,8 @@ class PostingScheduler:
         # at once with `publishAt`.
         self.wait_for_upload_time = wait_for_upload_time
         # Whether a day folder must not be published yet (one of its images
-        # waits for a human approval; only `jobs run` passes it). Asked again
+        # waits for a human approval or is still being generated; only the
+        # jobs DAG passes it). Asked again
         # right before each Meta publication: the wait for its time can last
         # hours, and an image may be asked about meanwhile.
         self.holds = holds
@@ -340,14 +348,16 @@ class PostingScheduler:
         return [pub for pub in publications if not self._held(profile, pub)]
 
     def _held(self, profile: Profile, pub: Publication) -> bool:
-        if self.holds is None or not self.holds(pub.day_folder):
+        reason = self.holds(pub.day_folder) if self.holds is not None else None
+        if not reason:
             return False
         logger.info(
-            "[{}] {} {}/{} waits for an image approval; not publishing it yet",
+            "[{}] {} {}/{} {}; not publishing it yet",
             self.platform_name,
             profile.name,
             pub.day_folder.parent.name,
             pub.day_folder.name,
+            reason,
         )
         return True
 
@@ -390,6 +400,23 @@ class PostingScheduler:
         )
         return row["platform_post_id"] if row else None
 
+    def _went_out(self, profile: Profile, pub: Publication) -> bool:
+        """Whether the post a re-plan outdated is out by now, or less than
+        `FANVUE_EDIT_MARGIN` from it (`goes_out_at`, recorded when it was
+        outdated): only a post still scheduled is updated."""
+        if self.job_store is None:
+            return False
+        row = self.job_store.publication(
+            profile.name,
+            self.platform_name,
+            pub.day_folder.parent.name,
+            pub.day_folder.name,
+        )
+        if row is None or row["goes_out_at"] is None:
+            return False
+        goes_out_at = datetime.fromisoformat(row["goes_out_at"])
+        return goes_out_at <= datetime.now(timezone.utc) + FANVUE_EDIT_MARGIN
+
     def _record_publishing(self, profile: Profile, pub: Publication) -> None:
         if self.job_store is not None:
             self.job_store.mark_publishing(
@@ -400,7 +427,11 @@ class PostingScheduler:
             )
 
     def _record_published(
-        self, profile: Profile, pub: Publication, response: Any
+        self,
+        profile: Profile,
+        pub: Publication,
+        response: Any,
+        forget_goes_out_at: bool = False,
     ) -> None:
         if self.job_store is not None:
             self.job_store.mark_published(
@@ -409,6 +440,7 @@ class PostingScheduler:
                 pub.day_folder.parent.name,
                 pub.day_folder.name,
                 platform_post_id=_platform_post_id(response),
+                forget_goes_out_at=forget_goes_out_at,
             )
 
     def _record_failed(self, profile: Profile, pub: Publication, error: str) -> None:
@@ -514,6 +546,15 @@ class PostingScheduler:
                 )
 
             post_uuid = self._existing_post(profile, pub)
+            if post_uuid is not None and self._went_out(profile, pub):
+                logger.warning(
+                    "Fanvue post {} of {} went out before its replacement was "
+                    "ready; leaving it as it is",
+                    post_uuid,
+                    pub.day_folder,
+                )
+                self._record_published(profile, pub, {"uuid": post_uuid})
+                continue
             self._record_publishing(profile, pub)
             for attempt in range(1, FANVUE_UPLOAD_MAX_ATTEMPTS + 1):
                 try:
@@ -558,7 +599,10 @@ class PostingScheduler:
                     continue
                 # Outside the `try`, so a failure to record the success can
                 # never be mistaken for a failed upload and post it again.
-                self._record_published(profile, pub, fanvue_resp)
+                # The post now goes out at the day's own time.
+                self._record_published(
+                    profile, pub, fanvue_resp, forget_goes_out_at=True
+                )
                 break
 
     async def _update_fanvue_post(

@@ -17,6 +17,7 @@ OUTCOME_REUSED = "reused"
 OUTCOME_FAILED = "failed"
 OUTCOME_NOT_REACHED = "not reached"
 OUTCOME_FROZEN = "frozen (not re-planned)"
+OUTCOME_PARTIAL = "partly re-planned"
 
 SCHEDULE_PUBLISHED = "published"
 SCHEDULE_SKIPPED = "skipped"
@@ -82,6 +83,10 @@ def _planning_detail_text(detail: dict[str, Any]) -> str:
         f"model {model}, fallback: {fallback}, "
         f"pinned: {detail.get('pinned_corrections', 0)}"
     )
+
+
+def _day_list(days: Any) -> str:
+    return ", ".join(str(day) for day in days or []) or "none"
 
 
 _IMAGE_KIND_LABELS = {
@@ -157,6 +162,13 @@ def build_run_rows(events: list[dict[str, Any]]) -> list[RunRow]:
             continue  # folded into plan_done/plan_failed's own detail
         elif kind == "plan_frozen":
             row.outcome = OUTCOME_FROZEN
+        elif kind == "plan_partial":
+            row.outcome = OUTCOME_PARTIAL
+            row.planning_detail = (
+                f"{_planning_detail_text(detail)}, "
+                f"kept days {_day_list(detail.get('kept_days'))}, "
+                f"re-planned days {_day_list(detail.get('replanned_days'))}"
+            )
         elif kind in ("arc_done", "chapter_done"):
             label = _STORY_STAGE_LABELS.get(
                 str(detail.get("stage", "")), _STORY_KIND_LABELS[kind]

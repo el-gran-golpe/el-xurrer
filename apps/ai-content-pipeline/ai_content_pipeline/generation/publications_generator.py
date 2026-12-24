@@ -3,7 +3,7 @@ from pathlib import Path
 from slugify import slugify
 from tqdm import tqdm
 from loguru import logger
-from typing import List, Any
+from typing import Any, Collection, List
 from dataclasses import dataclass
 
 from ai_content_pipeline.integrations.comfyui.local import ComfyLocal
@@ -40,12 +40,16 @@ class DirectoryManager:
     def __init__(self, base_path: Path):
         self.base_path = base_path
 
-    def create_structure(self, plan: WeekPlan) -> None:
+    def create_structure(self, plan: WeekPlan, skip_days: Collection[int] = ()) -> None:
+        """Writes each day's `captions.txt` and `upload_times.txt`, leaving
+        the folders of `skip_days` (day numbers) untouched."""
         self.base_path.mkdir(parents=True, exist_ok=True)
         week_folder = self.base_path / plan.week
         week_folder.mkdir(exist_ok=True)
 
         for day in plan.days:
+            if day.day in skip_days:
+                continue
             day_folder = week_folder / f"day_{day.day}"
             day_folder.mkdir(exist_ok=True)
 
