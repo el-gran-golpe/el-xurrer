@@ -104,11 +104,21 @@ def fakes(monkeypatch, profile: Profile):
             ]
 
     class FakePostingScheduler:
+        """A successful upload: every day of the week ends up `published` in
+        the job_store, which `run_schedule` checks before marking it done."""
+
         def __init__(self, **kwargs):
             uploaded.append(kwargs)
+            self.kwargs = kwargs
 
         async def upload(self) -> None:
-            pass
+            store = self.kwargs["job_store"]
+            platform = self.kwargs["platform_name"]
+            for profile in self.kwargs["template_profiles"]:
+                publications = tasks._publications_dir(profile, platform)
+                for week in self.kwargs["weeks"]:
+                    for day in (publications / week).glob("day_*"):
+                        store.mark_published(profile.name, platform, week, day.name)
 
     monkeypatch.setattr(tasks, "PlanningManager", FakePlanningManager)
     monkeypatch.setattr(tasks, "PostingScheduler", FakePostingScheduler)

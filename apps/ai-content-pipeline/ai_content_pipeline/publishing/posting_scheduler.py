@@ -2,7 +2,7 @@ import asyncio
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Collection, Iterator, List, Type, Union, cast
+from typing import Any, Collection, Iterator, List, Protocol, Type, Union, cast
 
 from ai_content_pipeline.integrations.fanvue.publisher import FanvueAPIPublisher
 from ai_content_pipeline.integrations.meta.graph_api import MetaPublisher
@@ -11,6 +11,57 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict, field_validator, ValidationError
 
 from ai_content_pipeline.domain.types import Platform, Profile
+
+
+class PublicationStore(Protocol):
+    """
+    The per-day publishing record `PostingScheduler` reads and writes when it
+    gets a `job_store` (`jobs/store.py:JobStore` implements it). A Protocol
+    rather than an import, so `publishing/` does not depend on `jobs/`.
+    """
+
+    def published_days(
+        self, profile: str, platform: Platform, week: str
+    ) -> set[str]: ...
+
+    def mark_publishing(
+        self, profile: str, platform: Platform, week: str, day: str
+    ) -> None: ...
+
+    def mark_published(
+        self,
+        profile: str,
+        platform: Platform,
+        week: str,
+        day: str,
+        platform_post_id: str | None = None,
+        note: str | None = None,
+    ) -> None: ...
+
+    def mark_publication_failed(
+        self, profile: str, platform: Platform, week: str, day: str, error: str
+    ) -> None: ...
+
+
+def _platform_post_id(response: Any) -> str | None:
+    """
+    The post id out of a publisher's response: Fanvue's post data carries
+    `uuid`, Meta's `{"instagram": {"id": ...}}` the Instagram media id.
+    `None` when there is none (fakes in tests, or an unexpected shape) — the
+    day still counts as published, only the id is missing.
+    """
+    if not isinstance(response, dict):
+        return None
+    nested = response.get("instagram")
+    if isinstance(nested, dict):
+        response = nested
+    value = response.get("uuid") or response.get("id")
+    return str(value) if value else None
+
+
+def _error_message(err: Exception) -> str:
+    # httpx transport errors can have an empty str(), keep the type name.
+    return str(err) or type(err).__name__
 
 
 FANVUE_UPLOAD_MAX_ATTEMPTS = 3
@@ -103,6 +154,7 @@ class PostingScheduler:
         publisher: Union[Type[MetaPublisher], Type[FanvueAPIPublisher]],
         resume: bool = False,
         weeks: Collection[str] | None = None,
+        job_store: PublicationStore | None = None,
     ):
         self.platform_name = platform_name
         self.template_profiles = template_profiles
@@ -112,6 +164,13 @@ class PostingScheduler:
         # planned). `None` reads every week folder under `publications/`,
         # which is what the `all run_all`/`pipeline.py` fallback path needs.
         self.weeks = weeks
+        # Per-day publishing record (only `jobs run` passes one). With it,
+        # days already `published` are skipped and every attempt is recorded
+        # (`publishing` before the API call, `published`/`failed` after), so
+        # a re-run never publishes a day twice and never drops one. A day
+        # left `publishing` or `failed` is retried. `None` keeps the
+        # stateless behavior of `all run_all`/`meta schedule`/`fanvue schedule`.
+        self.job_store = job_store
 
     async def upload(self) -> None:
         results = await asyncio.gather(
@@ -172,6 +231,9 @@ class PostingScheduler:
                 )
             publications = pending_publications
 
+        if self.job_store is not None:
+            publications = self._drop_published(profile, publications)
+
         if self.platform_name == Platform.FANVUE:
             try:
                 await self._upload_via_fanvue_api(
@@ -189,6 +251,61 @@ class PostingScheduler:
             )
         else:
             raise NotImplementedError(f"Unsupported platform: {self.platform_name}")
+
+    def _drop_published(
+        self, profile: Profile, publications: list[Publication]
+    ) -> list[Publication]:
+        assert self.job_store is not None
+        published: dict[str, set[str]] = {}
+        pending = []
+        for pub in publications:
+            week = pub.day_folder.parent.name
+            if week not in published:
+                published[week] = self.job_store.published_days(
+                    profile.name, self.platform_name, week
+                )
+            if pub.day_folder.name in published[week]:
+                logger.info(
+                    "[{}] {} {}/{} already published; skipping",
+                    self.platform_name,
+                    profile.name,
+                    week,
+                    pub.day_folder.name,
+                )
+                continue
+            pending.append(pub)
+        return pending
+
+    def _record_publishing(self, profile: Profile, pub: Publication) -> None:
+        if self.job_store is not None:
+            self.job_store.mark_publishing(
+                profile.name,
+                self.platform_name,
+                pub.day_folder.parent.name,
+                pub.day_folder.name,
+            )
+
+    def _record_published(
+        self, profile: Profile, pub: Publication, response: Any
+    ) -> None:
+        if self.job_store is not None:
+            self.job_store.mark_published(
+                profile.name,
+                self.platform_name,
+                pub.day_folder.parent.name,
+                pub.day_folder.name,
+                platform_post_id=_platform_post_id(response),
+            )
+
+    def _record_failed(self, profile: Profile, pub: Publication, error: str) -> None:
+        if self.job_store is not None:
+            self.job_store.mark_publication_failed(
+                profile.name,
+                self.platform_name,
+                pub.day_folder.parent.name,
+                pub.day_folder.name,
+                error,
+            )
 
     async def _upload_via_api(
         self,
@@ -208,6 +325,7 @@ class PostingScheduler:
             # We have to wait anyway since Instagram does not have a built-in api for scheduling
             await self._wait_for_time(pub.upload_time)
 
+            self._record_publishing(profile, pub)
             try:
                 meta_resp = await client.upload_publication(
                     pub.image_paths,
@@ -218,6 +336,9 @@ class PostingScheduler:
 
             except Exception as err:
                 logger.error(f"API upload failed for {pub.day_folder}: {err}")
+                self._record_failed(profile, pub, _error_message(err))
+                continue
+            self._record_published(profile, pub, meta_resp)
 
     async def _wait_for_time(self, scheduled: datetime) -> None:
         """
@@ -268,17 +389,16 @@ class PostingScheduler:
                     f"Scheduling {pub.day_folder.name} via Fanvue API for {publish_at}"
                 )
 
+            self._record_publishing(profile, pub)
             for attempt in range(1, FANVUE_UPLOAD_MAX_ATTEMPTS + 1):
                 try:
-                    await client.post_publication_batch(
+                    fanvue_resp = await client.post_publication_batch(
                         pub.image_paths, pub.caption_text, publish_at
                     )
-                    break
                 except Exception as err:
-                    # httpx transport errors can have an empty str(), so fall
-                    # back to the exception type name to avoid a blank message.
-                    message = str(err) or type(err).__name__
+                    message = _error_message(err)
                     if attempt == FANVUE_UPLOAD_MAX_ATTEMPTS:
+                        self._record_failed(profile, pub, message)
                         logger.error(
                             "API upload failed for {} after {} attempts: {}",
                             pub.day_folder,
@@ -296,3 +416,8 @@ class PostingScheduler:
                             delay,
                         )
                         await asyncio.sleep(delay)
+                    continue
+                # Outside the `try`, so a failure to record the success can
+                # never be mistaken for a failed upload and post it again.
+                self._record_published(profile, pub, fanvue_resp)
+                break
