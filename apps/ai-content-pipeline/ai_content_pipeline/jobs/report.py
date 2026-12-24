@@ -151,7 +151,10 @@ def build_run_rows(events: list[dict[str, Any]]) -> list[RunRow]:
         elif kind == "plan_frozen":
             row.outcome = OUTCOME_FROZEN
         elif kind in ("arc_done", "chapter_done"):
-            row.story = _append_story(row.story, _STORY_KIND_LABELS[kind])
+            label = _STORY_KIND_LABELS[kind]
+            if detail.get("stage") == "brief":
+                label = "chapter brief generated"
+            row.story = _append_story(row.story, label)
             row.outcome = OUTCOME_PLANNED
         elif kind in ("arc_reused", "chapter_reused"):
             row.story = _append_story(row.story, _STORY_KIND_LABELS[kind])

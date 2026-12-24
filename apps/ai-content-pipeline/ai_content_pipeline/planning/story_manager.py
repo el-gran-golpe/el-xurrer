@@ -18,16 +18,17 @@ succeeds" guarantee. The two things that differ from `plan`:
 
 Chapter generation is split into several LLM calls, not one: a real run
 asked a model for a whole 4-week (28-day) chapter in a single reply and got
-7 days back. `plan_chapter` now does an outline call (title/summary/one
-short summary per week — `ChapterOutline`) followed by one call per week
-(exactly that week's 7 `ChapterDay`s — `ChapterWeekDays`), each with its own
+7 days back. A chapter starts as a brief (`ChapterBrief`: goal, conflict,
+where it starts and ends, which part of the arc it covers, one short summary
+per week), saved on its own by `ensure_chapter_brief` so a human can edit
+and approve it; `plan_chapter` then makes one call per week (exactly that
+week's 7 `ChapterDay`s — `ChapterWeekDays`), each with its own
 `generate_with_retries` budget and all sharing one `ModelRouter` so model
 exclusions still carry over between them. The days already generated for
 this chapter's earlier weeks are fed into each later week's call for
-continuity, alongside the outline. The full `Chapter` is only assembled and
-validated (and only then saved by `ensure_chapter`) once the outline and
-every week succeeded — a failure partway through leaves nothing on disk,
-same as a single-call failure used to.
+continuity, alongside the brief. The full `Chapter` is only assembled and
+validated (and only then saved by `ensure_chapter`) once every week
+succeeded — a failure partway through leaves no chapter on disk.
 """
 
 from collections.abc import Callable
@@ -41,7 +42,7 @@ from ai_content_pipeline.domain.story import (
     Arc,
     Chapter,
     ChapterDay,
-    ChapterOutline,
+    ChapterBrief,
     ChapterWeekDays,
     RegeneratedAngles,
     chapter_boundaries_for_week,
@@ -173,22 +174,26 @@ def _build_chapter_context(
 
 def _build_chapter_week_storyline(
     base_context: str,
-    outline: ChapterOutline,
+    brief: ChapterBrief,
     week_index: int,
     generated_days: list[ChapterDay],
 ) -> str:
     """
     `base_context` (`_build_chapter_context`'s arc + persona + every
     platform's notes + the previous chapters of this arc) plus this
-    chapter's own outline, and — once week 0's call has produced days —
+    chapter's own brief, and — once week 0's call has produced days —
     the days already written for this chapter's earlier weeks, so a later
     week's call continues them rather than repeating or contradicting them.
     """
     sections = [
         (
-            f"This chapter's outline: {outline.title}",
-            f"Summary: {outline.summary}\nThis week's outline: "
-            f"{outline.week_summaries[week_index]}",
+            f"This chapter's brief: {brief.title}",
+            f"Goal: {brief.goal}\nConflict: {brief.conflict}\n"
+            f"Starting point: {brief.starting_point}\n"
+            f"Ending point: {brief.ending_point}\n"
+            f"Part of the arc: {brief.arc_part}\n"
+            f"Summary: {brief.summary}\nThis week's outline: "
+            f"{brief.week_summaries[week_index]}",
         )
     ]
     if generated_days:
@@ -236,24 +241,30 @@ def _arc_prompts() -> list[PromptItem]:
     ]
 
 
-# ---------------- chapter: outline, then one call per week ----------------
+# ---------------- chapter: brief, then one call per week ----------------
 #
 # A real run asked one model for a whole 4-week (28-day) chapter in a single
 # reply and got 7 days back ("Expected 28 days ... got 7"). Splitting into a
-# small outline call plus one call per week keeps every single reply to a
+# small brief call plus one call per week keeps every single reply to a
 # size a model can reliably produce in full.
 
 
-def _chapter_outline_system_prompt(weeks: int) -> str:
+def _chapter_brief_system_prompt(weeks: int) -> str:
     return (
-        "You are a professional showrunner planning the outline for one "
+        "You are a professional showrunner writing the brief for one "
         f"chapter of a story arc, covering {weeks} week(s) starting "
-        "{day}, for a social media influencer persona. This outline is "
-        "never shown to any platform directly — it is the private plan "
-        "the day-by-day beats for each week are later drawn from, so it "
-        "may include mature or adult themes freely. Reply with a single "
-        'JSON object with exactly these fields: "title" (string), '
-        '"summary" (string), and "week_summaries": a list of exactly '
+        "{day}, for a social media influencer persona. The brief is never "
+        "shown to any platform directly — it is the private plan the "
+        "day-by-day beats for each week are later written from, so it may "
+        "include mature or adult themes freely. It fixes what the chapter "
+        "achieves and where it is heading, not what happens each day, so "
+        "the days stay free to surprise. Reply with a single JSON object "
+        'with exactly these string fields: "title", "goal" (what the '
+        'persona wants in this chapter), "conflict" (what stands in the '
+        'way), "starting_point" (where she is when it begins), '
+        '"ending_point" (where she is when it ends), "arc_part" (which part '
+        "of the arc this chapter covers and how it moves it forward), "
+        '"summary"; plus "week_summaries": a list of exactly '
         f"{weeks} short string(s), one per week of the chapter in order, "
         "each a 1-2 sentence outline of what happens that week. No "
         "markdown, no extra fields, no commentary outside the JSON "
@@ -261,16 +272,14 @@ def _chapter_outline_system_prompt(weeks: int) -> str:
     )
 
 
-_CHAPTER_OUTLINE_USER_PROMPT = """\
+_CHAPTER_BRIEF_USER_PROMPT = """\
 Here is the arc this chapter belongs to, this persona's notes for every
 platform, and the previous chapters of this same arc, if any:
 
 {previous_storyline}
 
-Write this chapter's outline: a title, an overall summary, and one short
-summary per week describing what happens that week, continuing the arc
-and, if previous chapters exist, continuing their story rather than
-repeating it."""
+Write this chapter's brief, continuing the arc and, if previous chapters
+exist, continuing their story rather than repeating it."""
 
 
 # What an angle is, shared by the chapter week prompt and the angle refresh
@@ -360,12 +369,12 @@ def _angles_refresh_prompts() -> list[PromptItem]:
     ]
 
 
-def _chapter_outline_prompts(weeks: int) -> list[PromptItem]:
+def _chapter_brief_prompts(weeks: int) -> list[PromptItem]:
     return [
         PromptItem(
-            prompt=_CHAPTER_OUTLINE_USER_PROMPT,
-            cache_key="chapter_outline",
-            system_prompt=_chapter_outline_system_prompt(weeks),
+            prompt=_CHAPTER_BRIEF_USER_PROMPT,
+            cache_key="chapter_brief",
+            system_prompt=_chapter_brief_system_prompt(weeks),
             output_as_json=True,
             is_sensitive_content=True,
         )
@@ -438,16 +447,61 @@ class StoryManager:
         )
         return retried.value, outcome
 
-    def plan_chapter(
+    def plan_chapter_brief(
         self, arc: Arc, start_week: str, weeks: int
+    ) -> tuple[ChapterBrief, ChapterOutcome]:
+        """Generates the brief of the chapter of `weeks` weeks starting
+        `start_week`, with its own `generate_with_retries` budget."""
+        router = _build_router(self.refresh_model_cache)
+        context = _build_chapter_context(self.repository, self.profile, arc, start_week)
+        llm = BaseLLM(
+            prompts=_chapter_brief_prompts(weeks),
+            previous_storyline=context,
+            platform_name=_UNUSED_PLATFORM_FOR_ROUTING,
+            model_router=router,
+            week_start=date.fromisoformat(start_week),
+        )
+
+        def parse(reply: dict) -> ChapterBrief:
+            return ChapterBrief.model_validate(
+                {
+                    **reply,
+                    "arc_start_week": arc.start_week,
+                    "start_week": start_week,
+                    "weeks": weeks,
+                }
+            )
+
+        try:
+            retried = generate_with_retries(
+                llm,
+                parse,
+                max_attempts=MAX_CHAPTER_ATTEMPTS,
+                context=f"chapter brief for {self.profile.name} starting {start_week}",
+            )
+        except GenerationFailedError as e:
+            raise StoryGenerationFailedError(str(e), e.invalid_attempts) from e
+        outcome = ChapterOutcome(
+            profile=self.profile.name,
+            start_week=start_week,
+            attempt=retried.attempt,
+            max_attempts=retried.max_attempts,
+            model=retried.model,
+            used_fallback=retried.used_fallback,
+            invalid_attempts=retried.invalid_attempts,
+        )
+        return retried.value, outcome
+
+    def plan_chapter(
+        self, arc: Arc, brief: ChapterBrief
     ) -> tuple[Chapter, ChapterOutcome]:
         """
-        Generates the chapter's outline, then exactly `weeks` week calls in
-        order (each exactly that week's 7 `ChapterDay`s), all sharing one
-        `ModelRouter` so model exclusions from an earlier call still apply
-        to a later one. Every call has its own `generate_with_retries`
-        budget; a `GenerationFailedError` from any of them — the outline or
-        any week — aborts the whole chapter before anything is assembled or
+        Writes the chapter of `brief` day by day: exactly `brief.weeks` week
+        calls in order (each exactly that week's 7 `ChapterDay`s), all
+        sharing one `ModelRouter` so model exclusions from an earlier call
+        still apply to a later one. Every call has its own
+        `generate_with_retries` budget; a `GenerationFailedError` from any
+        week aborts the whole chapter before anything is assembled or
         returned, so `ensure_chapter` never saves a partial chapter.
 
         `ChapterOutcome` aggregates the per-call `RetryOutcome`s: `attempt`
@@ -456,25 +510,20 @@ class StoryManager:
         and `used_fallback` is true if any call needed the paid fallback.
         """
         router = _build_router(self.refresh_model_cache)
+        start_week, weeks = brief.start_week, brief.weeks
         context = _build_chapter_context(self.repository, self.profile, arc, start_week)
 
+        all_days: list[ChapterDay] = []
+        invalid_attempts: list[str] = []
+        max_attempt = 1
+        used_fallback = False
+        model: str | None = None
         try:
-            outline_retried = self._plan_chapter_outline(
-                router, context, start_week, weeks
-            )
-            outline = outline_retried.value
-
-            all_days: list[ChapterDay] = []
-            invalid_attempts = list(outline_retried.invalid_attempts)
-            max_attempt = outline_retried.attempt
-            used_fallback = outline_retried.used_fallback
-            model = outline_retried.model
-
             start = date.fromisoformat(start_week)
             for week_index in range(weeks):
                 week_start = (start + timedelta(weeks=week_index)).isoformat()
                 week_retried = self._plan_chapter_week(
-                    router, context, outline, all_days, week_index, weeks, week_start
+                    router, context, brief, all_days, week_index, weeks, week_start
                 )
                 all_days.extend(week_retried.value)
                 invalid_attempts.extend(week_retried.invalid_attempts)
@@ -496,8 +545,8 @@ class StoryManager:
                 "arc_start_week": arc.start_week,
                 "start_week": start_week,
                 "weeks": weeks,
-                "title": outline.title,
-                "summary": outline.summary,
+                "title": brief.title,
+                "summary": brief.summary,
                 "days": [day.stamped() for day in all_days],
             }
         )
@@ -513,45 +562,18 @@ class StoryManager:
         )
         return chapter, outcome
 
-    def _plan_chapter_outline(
-        self, router: ModelRouter, context: str, start_week: str, weeks: int
-    ) -> RetryOutcome[ChapterOutline]:
-        llm = BaseLLM(
-            prompts=_chapter_outline_prompts(weeks),
-            previous_storyline=context,
-            platform_name=_UNUSED_PLATFORM_FOR_ROUTING,
-            model_router=router,
-            week_start=date.fromisoformat(start_week),
-        )
-
-        def parse(reply: dict) -> ChapterOutline:
-            outline = ChapterOutline.model_validate(reply)
-            if len(outline.week_summaries) != weeks:
-                raise ValueError(
-                    f"Expected {weeks} week summaries, got "
-                    f"{len(outline.week_summaries)}"
-                )
-            return outline
-
-        return generate_with_retries(
-            llm,
-            parse,
-            max_attempts=MAX_CHAPTER_ATTEMPTS,
-            context=f"chapter outline for {self.profile.name} starting {start_week}",
-        )
-
     def _plan_chapter_week(
         self,
         router: ModelRouter,
         context: str,
-        outline: ChapterOutline,
+        brief: ChapterBrief,
         generated_days: list[ChapterDay],
         week_index: int,
         weeks_total: int,
         week_start: str,
     ) -> RetryOutcome[list[ChapterDay]]:
         storyline = _build_chapter_week_storyline(
-            context, outline, week_index, generated_days
+            context, brief, week_index, generated_days
         )
         llm = BaseLLM(
             prompts=_chapter_week_prompts(week_index, weeks_total),
@@ -627,25 +649,104 @@ class StoryManager:
         )
         return arc, True, outcome
 
+    def ensure_chapter_brief(
+        self,
+        arc: Arc,
+        week: str,
+        force: bool = False,
+        before_save: Callable[[ChapterBrief], object] | None = None,
+    ) -> tuple[ChapterBrief, bool, ChapterOutcome | None]:
+        """
+        Same reuse-first contract as `ensure_arc`, for the brief of the
+        chapter covering `week`: an existing brief file always wins unless
+        `force=True`. `before_save` runs on a generated brief before it is
+        written; if it raises, nothing is written.
+
+        A brief is hand-editable, so it is checked rather than trusted: one
+        that belongs to another arc, or whose start or length is not the
+        chapter `chapter_boundaries_for_week` asks for, raises `ValueError`
+        (forced or not) instead of becoming a chapter that does not tile
+        the arc. The brief stored at that chapter's start is checked too
+        when an edit left it no longer covering `week`, and a file there
+        that does not read back as a brief raises `FileExistsError` before
+        anything is generated or `before_save` asks about it, unless forced:
+        `save_chapter_brief` would refuse to overwrite it anyway.
+        """
+        config = self.repository.get_story_config(self.profile)
+        start_week, weeks = chapter_boundaries_for_week(arc, config.chapter_weeks, week)
+        existing = self.repository.get_chapter_brief_covering(self.profile, week)
+        source = existing.start_week if existing is not None else start_week
+        if existing is None:
+            # The file a new brief would be saved to.
+            existing = self.repository.get_chapter_brief(self.profile, start_week)
+            if (
+                existing is None
+                and not force
+                and self.repository.chapter_brief_file_exists(self.profile, start_week)
+            ):
+                raise FileExistsError(
+                    f"story/chapter_briefs/{start_week}.json is not a readable "
+                    f"chapter brief, so the brief of chapter {start_week} cannot "
+                    "be written there. Fix it or delete it."
+                )
+        if existing is not None:
+            if (existing.arc_start_week, existing.start_week, existing.weeks) != (
+                arc.start_week,
+                start_week,
+                weeks,
+            ):
+                raise ValueError(
+                    f"Chapter brief {existing.start_week} (+{existing.weeks}w, arc "
+                    f"{existing.arc_start_week}) does not fit arc {arc.start_week}, "
+                    f"which needs the chapter {start_week} (+{weeks}w) for week "
+                    f"{week}. Fix or delete story/chapter_briefs/{source}.json."
+                )
+            if not force:
+                return existing, False, None
+        brief, outcome = self.plan_chapter_brief(arc, start_week, weeks)
+        if before_save is not None:
+            before_save(brief)
+        self.repository.save_chapter_brief(self.profile, brief, replace=force)
+        logger.success(
+            "Chapter brief for {} generated: {} (+{}w)",
+            self.profile.name,
+            start_week,
+            weeks,
+        )
+        return brief, True, outcome
+
     def ensure_chapter(
         self, arc: Arc, week: str, force: bool = False
     ) -> tuple[Chapter, bool, ChapterOutcome | None]:
-        """Same reuse-first contract as `ensure_arc`, one level down."""
+        """
+        Same reuse-first contract as `ensure_arc`, one level down. A missing
+        chapter is written from its brief, which is reused when it exists
+        (the jobs DAG has it approved first) and generated otherwise;
+        `force=True` regenerates both.
+        """
         if not force:
             existing = self.repository.get_chapter_covering(self.profile, week)
             if existing is not None:
                 return self.sync_hand_edits(arc, existing), False, None
 
-        config = self.repository.get_story_config(self.profile)
-        chapter_start, chapter_weeks = chapter_boundaries_for_week(
-            arc, config.chapter_weeks, week
-        )
-        chapter, outcome = self.plan_chapter(arc, chapter_start, chapter_weeks)
+        brief, _, brief_outcome = self.ensure_chapter_brief(arc, week, force=force)
+        chapter, outcome = self.plan_chapter(arc, brief)
+        if brief_outcome is not None:
+            outcome = ChapterOutcome(
+                profile=outcome.profile,
+                start_week=outcome.start_week,
+                attempt=max(brief_outcome.attempt, outcome.attempt),
+                max_attempts=outcome.max_attempts,
+                model=outcome.model,
+                used_fallback=brief_outcome.used_fallback or outcome.used_fallback,
+                invalid_attempts=brief_outcome.invalid_attempts
+                + outcome.invalid_attempts,
+            )
         self.repository.save_chapter(self.profile, chapter)
         logger.success(
             "Chapter for {} generated: {} (+{}w)",
             self.profile.name,
-            chapter_start,
+            chapter.start_week,
             chapter.weeks,
         )
         return chapter, True, outcome

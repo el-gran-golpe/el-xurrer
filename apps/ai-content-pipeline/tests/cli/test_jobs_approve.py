@@ -74,7 +74,7 @@ def test_jobs_approve_approves_the_arc(monkeypatch, held_arc):
     assert result.exit_code == 0, result.output
     assert f"#{held_arc} arc haru {WEEK} approved" in result.output
     store = _store()
-    assert approvals.arc_approved(store, "haru", WEEK)
+    assert approvals.is_approved(store, approvals.ARC, "haru", WEEK)
     assert store.approval(held_arc)["decided_by"] == "cli"
     store.close()
 
@@ -86,7 +86,7 @@ def test_jobs_reject_rejects_the_arc(monkeypatch, held_arc):
 
     assert result.exit_code == 0, result.output
     store = _store()
-    assert approvals.arc_rejected(store, "haru", WEEK)
+    assert approvals.is_rejected(store, approvals.ARC, "haru", WEEK)
     store.close()
 
 
@@ -120,5 +120,5 @@ def test_jobs_approve_after_a_double_dash_skips_the_preflight_too(
 
     assert result.exit_code == 0, result.output
     store = _store()
-    assert approvals.arc_approved(store, "haru", WEEK)
+    assert approvals.is_approved(store, approvals.ARC, "haru", WEEK)
     store.close()

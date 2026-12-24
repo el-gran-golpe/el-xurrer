@@ -6,6 +6,7 @@ in the jobs DB; Telegram and the CLI only call these commands.
 from datetime import timedelta
 
 import pytest
+from conftest import make_chapter_brief
 
 from ai_content_pipeline.config import settings
 from ai_content_pipeline.domain.story import Arc
@@ -41,7 +42,7 @@ def _arc() -> Arc:
 def test_an_arc_the_pipeline_did_not_generate_counts_as_approved():
     """Arcs written by hand, by `arc plan` or before the gate existed have
     no approval request, and nobody is asked about them."""
-    assert approvals.arc_approved(_store(), "haru", WEEK)
+    assert approvals.is_approved(_store(), approvals.ARC, "haru", WEEK)
 
 
 def test_a_request_whose_save_fails_is_taken_back_as_a_rejection():
@@ -59,7 +60,7 @@ def test_a_request_whose_save_fails_is_taken_back_as_a_rejection():
     latest = store.latest_approval(approvals.ARC, "haru", WEEK)
     assert latest is not None and latest["id"] == requests[0]
     assert (latest["status"], latest["decided_by"]) == ("rejected", "pipeline")
-    assert approvals.arc_rejected(store, "haru", WEEK)
+    assert approvals.is_rejected(store, approvals.ARC, "haru", WEEK)
     assert store.pending_approvals() == []
     assert store.unsent_notices() == []
 
@@ -79,7 +80,7 @@ def test_requesting_an_arc_approval_holds_it_and_asks_on_telegram():
 
     approval_id = approvals.request_arc_approval(store, "haru", _arc())
 
-    assert not approvals.arc_approved(store, "haru", WEEK)
+    assert not approvals.is_approved(store, approvals.ARC, "haru", WEEK)
     (notice,) = store.unsent_notices()
     assert "haru" in notice["text"] and WEEK in notice["text"]
     assert "Winter in Kyoto" in notice["text"] and "Money runs out" in notice["text"]
@@ -99,8 +100,8 @@ def test_an_approved_arc_goes_through_and_a_later_answer_changes_nothing():
 
     assert first.changed and "approved" in first.message
     assert not second.changed and "already approved" in second.message
-    assert approvals.arc_approved(store, "haru", WEEK)
-    assert approvals.arc_rejected(store, "haru", WEEK) is False
+    assert approvals.is_approved(store, approvals.ARC, "haru", WEEK)
+    assert approvals.is_rejected(store, approvals.ARC, "haru", WEEK) is False
 
 
 def test_a_rejected_arc_is_held_and_marked_for_regeneration():
@@ -110,8 +111,8 @@ def test_a_rejected_arc_is_held_and_marked_for_regeneration():
     result = approvals.decide(store, approval_id, approve=False, by="telegram")
 
     assert result.changed and "rejected" in result.message
-    assert not approvals.arc_approved(store, "haru", WEEK)
-    assert approvals.arc_rejected(store, "haru", WEEK)
+    assert not approvals.is_approved(store, approvals.ARC, "haru", WEEK)
+    assert approvals.is_rejected(store, approvals.ARC, "haru", WEEK)
 
 
 def test_a_new_request_for_the_same_arc_replaces_a_rejected_one():
@@ -121,8 +122,8 @@ def test_a_new_request_for_the_same_arc_replaces_a_rejected_one():
 
     approvals.request_arc_approval(store, "haru", _arc())
 
-    assert not approvals.arc_rejected(store, "haru", WEEK)
-    assert not approvals.arc_approved(store, "haru", WEEK)
+    assert not approvals.is_rejected(store, approvals.ARC, "haru", WEEK)
+    assert not approvals.is_approved(store, approvals.ARC, "haru", WEEK)
 
 
 def test_an_unknown_approval_id_is_reported():
@@ -136,7 +137,7 @@ def test_with_the_gate_off_a_held_arc_counts_as_approved(monkeypatch):
     approvals.request_arc_approval(store, "haru", _arc())
     monkeypatch.setattr(settings, "story_approval_required", False)
 
-    assert approvals.arc_approved(store, "haru", WEEK)
+    assert approvals.is_approved(store, approvals.ARC, "haru", WEEK)
 
 
 def test_pending_text_lists_what_waits_for_an_answer():
@@ -173,7 +174,7 @@ def test_a_new_request_replaces_one_still_waiting_for_the_same_arc():
     assert [row["id"] for row in store.pending_approvals()] == [new]
     result = approvals.decide(store, old, approve=True, by="telegram")
     assert not result.changed and "already replaced" in result.message
-    assert not approvals.arc_approved(store, "haru", WEEK)
+    assert not approvals.is_approved(store, approvals.ARC, "haru", WEEK)
 
 
 def test_answering_or_replacing_a_request_drops_its_unsent_notice():
@@ -191,3 +192,49 @@ def test_answering_or_replacing_a_request_drops_its_unsent_notice():
     ]
     assert buttons == [f"approval:{waiting}:approve"]
     assert replaced != waiting
+
+
+def test_a_chapter_brief_is_asked_and_answered_like_an_arc():
+    store = _store()
+    brief = make_chapter_brief(WEEK, weeks=2)
+
+    approval_id = approvals.request_chapter_brief_approval(store, "haru", brief)
+
+    assert not approvals.is_approved(store, approvals.CHAPTER_BRIEF, "haru", WEEK)
+    assert approvals.is_approved(store, approvals.ARC, "haru", WEEK)
+    (notice,) = store.unsent_notices()
+    assert notice["text"].startswith(f"Chapter brief for haru from {WEEK}")
+    assert "Week 2: week 1 summary" in notice["text"]
+    result = approvals.decide(store, approval_id, approve=True, by="cli")
+    assert result.message == (
+        f"#{approval_id} chapter brief haru {WEEK} approved: the next run "
+        "writes its days and plans."
+    )
+    assert approvals.is_approved(store, approvals.CHAPTER_BRIEF, "haru", WEEK)
+
+
+def test_a_long_chapter_brief_request_fits_one_telegram_message():
+    """Every field is clipped, but a long chapter adds a line per week: the
+    request is still cut to one message, keeping how to answer it."""
+    long = "x" * 2000
+    brief = make_chapter_brief(WEEK, weeks=12).model_copy(
+        update={
+            field: long
+            for field in (
+                "title",
+                "goal",
+                "conflict",
+                "starting_point",
+                "ending_point",
+                "arc_part",
+                "summary",
+            )
+        }
+        | {"week_summaries": [long] * 12}
+    )
+
+    text = approvals.chapter_brief_approval_text("haru", brief, 7)
+
+    assert len(text) <= 4096
+    assert "(cut, read it on Drive)" in text
+    assert text.endswith("edit it on Drive, then approve it.")

@@ -33,7 +33,8 @@ def plan(
     force: bool = typer.Option(
         False,
         "--force",
-        help="Regenerate even if a chapter already covers this week.",
+        help="Regenerate the chapter and its brief even if a chapter already "
+        "covers this week.",
     ),
     refresh_model_cache: bool = typer.Option(
         False, "--refresh-model-cache", help="Refresh the cached model catalog."
@@ -42,7 +43,9 @@ def plan(
     """
     Generate the chapter covering a week for selected profiles, if missing.
     The chapter depends on the arc, so the arc covering the same week is
-    generated first (never forced) if it is missing too.
+    generated first (never forced) if it is missing too. The chapter is
+    written from its brief (`story/chapter_briefs/`), which is generated
+    first when there is none. Nothing here asks for an approval.
     """
     profiles = resolve_profiles(profile_indexes, profile_names)
     target_week = week or planning_week_start(date.today()).isoformat()

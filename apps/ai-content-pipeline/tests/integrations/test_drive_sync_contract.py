@@ -69,9 +69,12 @@ def test_local_manifest_includes_story_config_and_dated_arcs_and_chapters(
     (story / "config.json").write_text("{}", encoding="utf-8")
     (story / "arcs" / "2026-10-05.json").write_text("{}", encoding="utf-8")
     (story / "chapters" / "2026-10-05.json").write_text("{}", encoding="utf-8")
+    (story / "chapter_briefs").mkdir(parents=True)
+    (story / "chapter_briefs" / "2026-10-05.json").write_text("{}", encoding="utf-8")
 
     manifest = sync._build_local_manifest(tmp_path)
 
+    assert Path("haru_profile/story/chapter_briefs/2026-10-05.json") in manifest
     assert Path("haru_profile/story/config.json") in manifest
     assert Path("haru_profile/story/arcs/2026-10-05.json") in manifest
     assert Path("haru_profile/story/chapters/2026-10-05.json") in manifest

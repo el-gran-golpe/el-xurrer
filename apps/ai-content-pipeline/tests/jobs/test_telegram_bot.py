@@ -328,7 +328,7 @@ def test_tapping_approve_approves_the_arc_and_removes_the_buttons(held_arc):
     _bot(db, api).run_once()
 
     store = JobStore(db)
-    assert approvals.arc_approved(store, "haru", "2027-01-04")
+    assert approvals.is_approved(store, approvals.ARC, "haru", "2027-01-04")
     store.close()
     ((chat, message_id, text, markup),) = api.edits
     assert (chat, message_id, markup) == (CHAT, 7, None)
@@ -344,7 +344,7 @@ def test_tapping_reject_rejects_the_arc(held_arc):
     _bot(db, api).run_once()
 
     store = JobStore(db)
-    assert approvals.arc_rejected(store, "haru", "2027-01-04")
+    assert approvals.is_rejected(store, approvals.ARC, "haru", "2027-01-04")
     store.close()
 
 
@@ -355,7 +355,7 @@ def test_a_tap_from_another_chat_changes_nothing(held_arc):
     _bot(db, api).run_once()
 
     store = JobStore(db)
-    assert not approvals.arc_approved(store, "haru", "2027-01-04")
+    assert not approvals.is_approved(store, approvals.ARC, "haru", "2027-01-04")
     store.close()
     assert api.edits == [] and api.answers == []
 
@@ -372,7 +372,7 @@ def test_a_tap_whose_message_telegram_cannot_edit_is_still_recorded(held_arc):
     bot.run_once()
 
     store = JobStore(db)
-    assert approvals.arc_approved(store, "haru", "2027-01-04")
+    assert approvals.is_approved(store, approvals.ARC, "haru", "2027-01-04")
     store.close()
     assert api.offsets[-1] == 6
     assert len(api.answers) == 1

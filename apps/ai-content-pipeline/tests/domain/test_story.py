@@ -7,7 +7,7 @@ from ai_content_pipeline.domain.story import (
     Arc,
     Chapter,
     ChapterDay,
-    ChapterOutline,
+    ChapterBrief,
     ChapterWeekDays,
     StoryConfig,
     chapter_boundaries_for_week,
@@ -174,17 +174,32 @@ def test_week_slice_rejects_a_week_outside_the_chapter():
         chapter.week_slice("2026-10-19")
 
 
-# ---------------- ChapterOutline / ChapterWeekDays (split chapter gen) ----
+# ---------------- ChapterBrief / ChapterWeekDays (split chapter gen) ----
 
 
-def test_chapter_outline_rejects_empty_week_summaries():
-    with pytest.raises(ValidationError, match="week_summaries"):
-        ChapterOutline(title="t", summary="s", week_summaries=[])
+def _brief(weeks: int, summaries: list[str]) -> ChapterBrief:
+    return ChapterBrief(
+        arc_start_week="2026-10-05",
+        start_week="2026-10-05",
+        weeks=weeks,
+        title="t",
+        goal="g",
+        conflict="c",
+        starting_point="s",
+        ending_point="e",
+        arc_part="p",
+        summary="sum",
+        week_summaries=summaries,
+    )
 
 
-def test_chapter_outline_accepts_one_summary_per_week():
-    outline = ChapterOutline(title="t", summary="s", week_summaries=["w0", "w1"])
-    assert outline.week_summaries == ["w0", "w1"]
+def test_chapter_brief_needs_one_summary_per_week():
+    with pytest.raises(ValidationError, match="Expected 2 week summaries, got 1"):
+        _brief(2, ["w0"])
+
+
+def test_chapter_brief_ends_on_its_last_week():
+    assert _brief(2, ["w0", "w1"]).end_week == "2026-10-12"
 
 
 def test_chapter_week_days_rejects_a_count_other_than_seven():
