@@ -48,6 +48,18 @@ def _isolated_jobs_db(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "jobs_db_path", tmp_path / "jobs" / "state.db")
 
 
+@pytest.fixture(autouse=True)
+def _story_approval_off(monkeypatch):
+    """
+    Turns the arc approval gate off (it is on by default), so a test that
+    generates an arc does not stop at the gate. Tests of the gate turn it
+    back on.
+    """
+    from ai_content_pipeline.config import settings
+
+    monkeypatch.setattr(settings, "story_approval_required", False)
+
+
 PROMPTS = {
     "lang": "en",
     "prompts": [

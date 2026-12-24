@@ -12,7 +12,7 @@ from collections.abc import Collection, Iterable
 from datetime import date, timedelta
 from typing import Any
 
-from ai_content_pipeline.jobs import report
+from ai_content_pipeline.jobs import approvals, report
 from ai_content_pipeline.jobs.store import JobStatus, JobStore
 from ai_content_pipeline.jobs.tasks import parse_job_id
 
@@ -179,4 +179,7 @@ def status_text(store: JobStore, today: date) -> str:
                 f"images {row.images_done}/{row.images_total}, "
                 f"schedule {row.schedule_status}"
             )
+    if store.pending_approvals():
+        lines.append("")
+        lines.append(approvals.pending_text(store))
     return fit_message("\n".join(lines))

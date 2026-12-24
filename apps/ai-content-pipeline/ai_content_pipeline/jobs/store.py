@@ -502,6 +502,17 @@ class JobStore:
         )
         self._conn.commit()
 
+    def drop_unsent_notice(self, dedup_key: str) -> None:
+        """Gives up on the unsent notice holding `dedup_key`, if any: what it
+        was about no longer needs telling (an approval answered elsewhere).
+        Recorded as 'expired', like a notice too old to send."""
+        self._conn.execute(
+            "UPDATE notices SET outcome = 'expired', dedup_key = NULL "
+            "WHERE dedup_key = ? AND outcome IS NULL",
+            (dedup_key,),
+        )
+        self._conn.commit()
+
     def expire_notices(self, older_than: timedelta) -> int:
         """Gives up on unsent notices older than `older_than` (Telegram was
         down for that long, or no bot is configured): sending them late
@@ -509,13 +520,71 @@ class JobStore:
         released, so a problem the user never heard about is notified again
         if it happens again."""
         cutoff = (datetime.now(timezone.utc) - older_than).isoformat()
+        # A notice with buttons asks for an answer (an approval) and stays
+        # valid until it is given, so it never expires; answering drops it
+        # (`drop_unsent_notice`).
         cursor = self._conn.execute(
             "UPDATE notices SET outcome = 'expired', dedup_key = NULL "
-            "WHERE outcome IS NULL AND created_at < ?",
+            "WHERE outcome IS NULL AND reply_markup IS NULL AND created_at < ?",
             (cutoff,),
         )
         self._conn.commit()
         return cursor.rowcount
+
+    # --- Approvals (jobs/approvals.py) ---
+
+    def add_approval(self, kind: str, profile: str, subject: str) -> int:
+        """A new pending request for one slot; one still pending for the
+        same slot is marked 'replaced', so only the latest waits."""
+        self._conn.execute(
+            "UPDATE approvals SET status = 'replaced', decided_at = ? "
+            "WHERE kind = ? AND profile = ? AND subject = ? AND status = 'pending'",
+            (_now(), kind, profile, subject),
+        )
+        cursor = self._conn.execute(
+            "INSERT INTO approvals (kind, profile, subject, status, requested_at) "
+            "VALUES (?, ?, ?, 'pending', ?)",
+            (kind, profile, subject, _now()),
+        )
+        self._conn.commit()
+        assert cursor.lastrowid is not None
+        return cursor.lastrowid
+
+    def approval(self, approval_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            f"SELECT {_APPROVAL_COLUMNS} FROM approvals WHERE id = ?",
+            (approval_id,),
+        ).fetchone()
+        return _approval_row(row)
+
+    def latest_approval(
+        self, kind: str, profile: str, subject: str
+    ) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            f"SELECT {_APPROVAL_COLUMNS} FROM approvals "
+            "WHERE kind = ? AND profile = ? AND subject = ? ORDER BY id DESC LIMIT 1",
+            (kind, profile, subject),
+        ).fetchone()
+        return _approval_row(row)
+
+    def decide_approval(self, approval_id: int, status: str, by: str) -> bool:
+        """Records the answer of a pending approval; False when it was
+        already answered (or does not exist), so a second tap changes
+        nothing."""
+        cursor = self._conn.execute(
+            "UPDATE approvals SET status = ?, decided_at = ?, decided_by = ? "
+            "WHERE id = ? AND status = 'pending'",
+            (status, _now(), by, approval_id),
+        )
+        self._conn.commit()
+        return cursor.rowcount == 1
+
+    def pending_approvals(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            f"SELECT {_APPROVAL_COLUMNS} FROM approvals WHERE status = 'pending' "
+            "ORDER BY id"
+        ).fetchall()
+        return [row for row in map(_approval_row, rows) if row is not None]
 
     def published_since(self, since: str) -> list[dict[str, Any]]:
         """Days that reached `published` at or after `since` (an ISO UTC
@@ -688,6 +757,27 @@ class JobStore:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _approval_row(row: tuple[Any, ...] | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    keys = (
+        "id",
+        "kind",
+        "profile",
+        "subject",
+        "status",
+        "requested_at",
+        "decided_at",
+        "decided_by",
+    )
+    return dict(zip(keys, row))
+
+
+_APPROVAL_COLUMNS = (
+    "id, kind, profile, subject, status, requested_at, decided_at, decided_by"
+)
 
 
 def _like_prefix(prefix: str) -> str:

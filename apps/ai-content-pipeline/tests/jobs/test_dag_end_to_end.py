@@ -374,7 +374,7 @@ async def test_a_mid_chain_story_failure_blocks_the_rest_of_the_chain_then_a_rer
             self.profile = profile
             self.repository = repository
 
-        def ensure_arc(self, week, force=False):
+        def ensure_arc(self, week, force=False, before_save=None):
             arc = self.repository.get_arc_covering(self.profile, week)
             assert arc is not None
             return arc, False, None

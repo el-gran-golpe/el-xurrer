@@ -50,7 +50,7 @@ def fake_story_manager(monkeypatch):
         def __init__(self, profile, repository, refresh_model_cache=False):
             self.profile = profile
 
-        def ensure_arc(self, week, force=False):
+        def ensure_arc(self, week, force=False, before_save=None):
             calls.append(
                 {
                     "method": "ensure_arc",

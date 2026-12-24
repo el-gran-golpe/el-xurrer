@@ -22,7 +22,7 @@ from ai_content_pipeline.integrations.meta.graph_api import (
     MetaPublisher,
     validate_meta_profile_auth,
 )
-from ai_content_pipeline.jobs import report
+from ai_content_pipeline.jobs import approvals, report
 from ai_content_pipeline.jobs.generation_backend import (
     GenerationBackend,
     LocalComfyBackend,
@@ -124,11 +124,18 @@ def register_handlers(
     `wait_for_upload_time` is passed to `run_schedule`. With
     `llm_retry_after`, a `story` or `plan` job that failed less than that
     long ago is left `failed` for a later run instead of calling the LLM
-    again.
+    again; so is a story whose arc failed to be prepared ahead that recently.
     """
 
     def failed_recently(job: Job, failure: JobEventKind) -> bool:
-        if llm_retry_after is None or store.status(job.id) is not JobStatus.FAILED:
+        status = store.status(job.id)
+        # Preparing an arc ahead records its failure under the story job of
+        # the arc's first week without failing that job (it may not even
+        # have a row yet): a story counts as failed until it is done.
+        failed = status is JobStatus.FAILED or (
+            failure is JobEventKind.STORY_FAILED and status is not JobStatus.DONE
+        )
+        if llm_retry_after is None or not failed:
             return False
         failed_at = store.last_event_at(job.id, [failure])
         if (
@@ -151,6 +158,7 @@ def register_handlers(
             repository=repository,
             refresh_model_cache=refresh_model_cache,
             run_id=run_id,
+            llm_retry_after=llm_retry_after,
         )
 
     async def handle_plan(batch: list[Job]) -> None:
@@ -860,5 +868,51 @@ def status(
         ]
         typer.echo("Current state:\n")
         typer.echo(report.render_overview(report.build_overview_rows(overview_jobs)))
+        if store.pending_approvals():
+            typer.echo("")
+            typer.echo(approvals.pending_text(store))
     finally:
         store.close()
+
+
+def _answer_approval(approval_id: int, approve: bool) -> None:
+    db_path = Path(settings.jobs_db_path)
+    if not db_path.exists():
+        typer.echo(f"No jobs database found at {db_path}.")
+        raise typer.Exit(1)
+    store = JobStore(db_path)
+    try:
+        decision = approvals.decide(store, approval_id, approve, by="cli")
+    finally:
+        store.close()
+    typer.echo(decision.message)
+    if not decision.changed:
+        raise typer.Exit(1)
+
+
+@app.command("approve")
+def approve(
+    approval_id: int = typer.Argument(
+        ..., help="Approval number, as `jobs status` or Telegram show it."
+    ),
+) -> None:
+    """
+    Approves something that waits for a human approval (today: an arc the
+    story step generated), the same as its Approve button on Telegram. The
+    next run writes what depended on it. Only touches the local jobs DB.
+    """
+    _answer_approval(approval_id, approve=True)
+
+
+@app.command("reject")
+def reject(
+    approval_id: int = typer.Argument(
+        ..., help="Approval number, as `jobs status` or Telegram show it."
+    ),
+) -> None:
+    """
+    Rejects something that waits for a human approval, the same as its
+    Reject button on Telegram: the next run generates a new one and asks
+    again. Only touches the local jobs DB.
+    """
+    _answer_approval(approval_id, approve=False)

@@ -779,3 +779,25 @@ async def test_a_second_serve_on_the_same_jobs_db_starts_no_bot(monkeypatch):
         await jobs_cli._serve([_profile()], max_ticks=1)
 
     assert started == []
+
+
+@pytest.mark.asyncio
+async def test_a_story_whose_arc_failed_ahead_is_not_retried_yet(monkeypatch):
+    """Preparing an arc ahead records its failure under the story job of
+    the arc's first week, which has no row yet: the story queued for that
+    week waits like a failed one instead of calling the LLM again."""
+    store = JobStore(_db())
+    store.record_event(
+        "earlier",
+        "story:haru:2026-12-21",
+        JobType.STORY,
+        "haru",
+        None,
+        "2026-12-21",
+        JobEventKind.STORY_FAILED,
+    )
+
+    called = await _run_story_and_plan(monkeypatch, store, timedelta(minutes=60))
+
+    assert called == ["plan:haru:meta:2026-12-21"]
+    store.close()

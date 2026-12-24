@@ -14,16 +14,23 @@ flowchart TD
 
   subgraph STORY["story · profile, W"]
     A1{"arc covering W<br/>on disk?"}
-    A1 -- no --> A2["generate arc<br/>starts after the previous arc"]
-    A1 -- yes --> C1
-    A2 -- ok --> C1
+    A1 -- no --> A2["generate arc<br/>starts after the previous arc<br/>(asks for approval)"]
+    A1 -- yes --> AR{"its approval<br/>rejected?"}
+    AR -- yes --> A3["generate it again, same start<br/>(asks for approval)"]
+    AR -- no --> AP
+    A2 -- ok --> AP
+    A3 -- ok --> AP
+    AP{"approved, or<br/>nobody asked?"}
+    AP -- yes --> C1
     C1{"chapter covering W<br/>on disk?"}
     C1 -- no --> C2["generate chapter<br/>outline + 1 call per week"]
     C1 -- yes --> E1{"a day's situation edited<br/>but not its angles?<br/>(week not started)"}
     E1 -- yes --> E2["regenerate those days' angles"]
   end
 
+  AP -- no --> HOLD["waiting: story job back to pending<br/>no plan for W, no story W+1<br/>next run tries again"]
   A2 -- fails --> SF["story_failed<br/>no plan for W, no story W+1"]
+  A3 -- fails --> SF
   C2 -- fails --> SF
   E2 -- fails --> SF
   E1 -- no --> OK["arc + chapter ready"]
@@ -32,6 +39,8 @@ flowchart TD
 
   OK --> NX{"weeks left?"}
   NX -- yes --> NEXT(["story · W+1"])
+  OK --> LA{"an arc of the next<br/>STORY_APPROVAL_LEAD_WEEKS weeks<br/>missing or rejected?"}
+  LA -- yes --> LG["generate it<br/>and ask for its approval"]
   OK --> H
 
   subgraph PLAN["plan · profile, P, W   (once per P = meta, fanvue)"]
@@ -75,6 +84,11 @@ flowchart TD
 - **Sizes.** `story/config.json` holds `arc_weeks` (default 12) and
   `chapter_weeks` (default 4). Chapters tile the arc from its start; the last
   one may be shorter.
+- **Approval.** With `STORY_APPROVAL_REQUIRED` on (the default), an arc the
+  story step generates waits for an answer on Telegram or `jobs approve` /
+  `jobs reject`; an arc nobody was asked about counts as approved. Generating
+  the next arc ahead never blocks week W, and a failure there is retried on a
+  later run.
 - **Outside `jobs run`.** `meta plan`, `fanvue plan` and `all run_all` also
   make sure the arc and chapter exist (and reconcile hand edits) before
   planning, without fingerprints or frozen weeks.

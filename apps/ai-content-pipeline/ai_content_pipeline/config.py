@@ -109,6 +109,18 @@ class Settings(BaseSettings):
     telegram_poll_seconds: int = Field(
         default=30, ge=1, le=50, validation_alias="TELEGRAM_POLL_SECONDS"
     )
+    # An arc the story step generates waits for a human approval (Telegram
+    # or `jobs approve`) before its chapters and plans are written.
+    story_approval_required: bool = Field(
+        default=True, validation_alias="STORY_APPROVAL_REQUIRED"
+    )
+    # With the gate on, the next arc is generated (and its approval asked)
+    # once the week being planned is this many weeks from the current arc's
+    # end, so there is time to answer before its first week is due. 0 waits
+    # until that first week is planned.
+    story_approval_lead_weeks: int = Field(
+        default=2, ge=0, validation_alias="STORY_APPROVAL_LEAD_WEEKS"
+    )
     # `jobs serve`: minutes between two Google Drive pulls (it also pulls at
     # startup), so a hand edit made on Drive reaches the service within this
     # time. It pushes only after a tick that changed a synced file.

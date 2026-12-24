@@ -40,6 +40,18 @@ def _print_startup_preflight_complete() -> None:
     typer.echo(STARTUP_PREFLIGHT_COMPLETE, err=True)
 
 
+_LOCAL_JOBS_COMMANDS = {("jobs", "status"), ("jobs", "approve"), ("jobs", "reject")}
+
+
+def _command() -> tuple[str, ...]:
+    """The first two words of the command line (e.g. `jobs approve`), past
+    a leading `--`, which Click also accepts before the command."""
+    words = sys.argv[1:]
+    while words[:1] == ["--"]:
+        words = words[1:]
+    return tuple(words[:2])
+
+
 @app.callback(invoke_without_command=True)
 def main_callback(ctx: typer.Context):
     """
@@ -50,15 +62,16 @@ def main_callback(ctx: typer.Context):
         typer.echo(ctx.get_help())
         return
 
-    # `jobs status` is a read-only report off the local jobs DB: it must
-    # never pull from Google Drive or load profiles (no network, no
-    # dependency on resources/ being in any particular state), so it skips
-    # this whole preflight instead of just no-opping it.
-    if len(sys.argv) >= 3 and (sys.argv[1], sys.argv[2]) == ("jobs", "status"):
+    # `jobs status` (a read-only report) and `jobs approve`/`jobs reject`
+    # (one row of the jobs DB) only touch the local jobs DB: they must never
+    # pull from Google Drive or load profiles (no network, no dependency on
+    # resources/ being in any particular state), so they skip this whole
+    # preflight instead of just no-opping it.
+    if _command() in _LOCAL_JOBS_COMMANDS:
         return
 
     # If running the full pipeline, switch to INFO before sync/load.
-    if len(sys.argv) >= 3 and (sys.argv[1], sys.argv[2]) in {
+    if _command() in {
         ("all", "run_all"),
         ("jobs", "run"),
         ("jobs", "serve"),
@@ -71,10 +84,7 @@ def main_callback(ctx: typer.Context):
     # that no API is called: it needs the profiles, which load from the
     # local resources, but never a Drive pull (temporary, goes away with the
     # command).
-    seeding = len(sys.argv) >= 3 and (sys.argv[1], sys.argv[2]) == (
-        "jobs",
-        "seed-publications",
-    )
+    seeding = _command() == ("jobs", "seed-publications")
     try:
         if not seeding:
             get_gdrive_sync().pull(profile_repository.resource_path)

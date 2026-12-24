@@ -139,3 +139,25 @@ CREATE TABLE IF NOT EXISTS notices (
     -- refused it for good, e.g. a malformed message) or NULL while pending.
     outcome TEXT CHECK (outcome IS NULL OR outcome IN ('sent', 'expired', 'rejected'))
 );
+
+-- Human approvals of what the pipeline generated (`jobs/approvals.py`).
+-- `kind` says what is approved ('arc' today) and `subject` which one (an
+-- arc's start week); the latest row of a (kind, profile, subject) is its
+-- current state. An approval is tied to that slot, not to the content, so a
+-- hand edit made after the request never needs a new approval. There is no
+-- CHECK on `kind`, so a new kind needs no table rebuild.
+CREATE TABLE IF NOT EXISTS approvals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    -- 'replaced': a newer request for the same slot superseded it before
+    -- anyone answered (the arc was generated again).
+    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'replaced')),
+    requested_at TEXT NOT NULL,
+    decided_at TEXT,
+    -- Who answered: 'telegram', 'cli', or 'pipeline' (a request taken back
+    -- because what it asked about could not be saved, `approvals.undo`).
+    decided_by TEXT
+);
+CREATE INDEX IF NOT EXISTS approvals_by_subject ON approvals (kind, profile, subject);
