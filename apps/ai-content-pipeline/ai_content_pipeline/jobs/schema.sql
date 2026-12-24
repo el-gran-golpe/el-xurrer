@@ -104,7 +104,7 @@ CREATE TABLE IF NOT EXISTS publications (
     day TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('publishing', 'published', 'failed')),
     -- Meta's Instagram media id or Fanvue's post uuid; NULL when unknown
-    -- (e.g. a day recorded by the temporary `jobs seed-publications`).
+    -- (e.g. a day recorded as already published without a platform call).
     platform_post_id TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
     error TEXT,

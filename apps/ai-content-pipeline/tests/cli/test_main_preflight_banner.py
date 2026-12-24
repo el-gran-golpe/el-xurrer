@@ -62,33 +62,3 @@ def test_jobs_status_skips_drive_pull_and_profile_loading(monkeypatch, capsys):
 
     assert events == []
     assert capsys.readouterr().err == ""
-
-
-def test_jobs_seed_publications_skips_drive_pull_but_loads_profiles(
-    monkeypatch, capsys
-):
-    """
-    `jobs seed-publications` only writes the local jobs DB and promises that
-    no API is called, so it must not pull from Google Drive. It still needs
-    the profiles, which are loaded from the local resources.
-    """
-    events = []
-
-    class FakeGoogleDriveSync:
-        def pull(self, resource_path):
-            raise AssertionError("seed-publications must never pull from Drive")
-
-    class FakeProfileRepository:
-        resource_path = "resources"
-
-        def load_profiles(self):
-            events.append(("load", None))
-
-    monkeypatch.setattr(cli_main, "get_gdrive_sync", lambda: FakeGoogleDriveSync())
-    monkeypatch.setattr(cli_main, "profile_repository", FakeProfileRepository())
-    monkeypatch.setattr(sys, "argv", ["main.py", "jobs", "seed-publications"])
-
-    cli_main.main_callback(SimpleNamespace(invoked_subcommand="jobs"))
-
-    assert events == [("load", None)]
-    assert "PREFLIGHT COMPLETE" in capsys.readouterr().err

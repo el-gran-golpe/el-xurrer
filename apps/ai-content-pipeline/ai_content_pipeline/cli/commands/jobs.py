@@ -62,7 +62,6 @@ from ai_content_pipeline.jobs.tasks import (
     run_plan,
     run_schedule,
     run_story,
-    seed_publications,
     story_job_id,
 )
 from ai_content_pipeline.llm.utils.utils import (
@@ -675,36 +674,6 @@ def run(
         )
         raise typer.Exit(1)
     logger.success("✅  DAG run finished — see {}", report_path)
-
-
-@app.command("seed-publications")
-def seed_publications_command():
-    """
-    TEMPORARY, removed once the first deploy of the per-day publications
-    record is verified: one-off for that deploy. Marks as published, without calling any
-    API, the days already on the platform (past-due days on Meta, every day
-    on Fanvue, which got the whole week at once) of every week whose schedule
-    job already started (running or done), so the next `jobs run` does not
-    publish them again.
-    Run it right after stopping the old container, then `jobs run`.
-    """
-    db_path = Path(settings.jobs_db_path)
-    if not db_path.exists():
-        typer.echo(f"No jobs database found at {db_path}.")
-        return
-
-    profiles = resolve_profiles([], None)
-    with tick_lock(db_path) as acquired:
-        if not acquired:
-            raise _lock_busy_exit("jobs seed-publications")
-        store = JobStore(db_path)
-        try:
-            seeded = seed_publications(store, profiles, now=datetime.now(timezone.utc))
-        finally:
-            store.close()
-    for profile_name, platform, week, day in seeded:
-        typer.echo(f"{profile_name} {platform.value} {week} {day}")
-    typer.echo(f"Seeded {len(seeded)} day(s) as published (no API was called).")
 
 
 async def _serve(profiles: list[Profile], max_ticks: int | None = None) -> None:

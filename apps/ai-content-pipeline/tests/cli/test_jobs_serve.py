@@ -1,6 +1,6 @@
 """
 `jobs serve`: the tick loop, what one tick does in serve mode, the jobs DB
-lock it shares with `jobs run`/`jobs seed-publications`, and how `jobs
+lock it shares with `jobs run`, and how `jobs
 status` reports ticks. Every external effect (LLM, ComfyUI, Meta, Fanvue,
 Drive) is faked; `_execute`'s own DAG is covered by tests/jobs/.
 """
@@ -73,26 +73,6 @@ def test_jobs_run_refuses_to_start_while_the_lock_is_held(monkeypatch, capsys):
     assert exit_info.value.exit_code == 1
     assert executed == []
     assert "did not start" in capsys.readouterr().err
-
-
-def test_seed_publications_refuses_to_start_while_the_lock_is_held(monkeypatch, capsys):
-    JobStore(_db()).close()
-    monkeypatch.setattr(jobs_cli, "resolve_profiles", lambda i, n: [_profile()])
-    seeded = []
-    monkeypatch.setattr(
-        jobs_cli, "seed_publications", lambda *a, **k: seeded.append(a) or []
-    )
-
-    with tick_lock(_db()):
-        with pytest.raises(typer.Exit) as exit_info:
-            jobs_cli.seed_publications_command()
-
-    assert exit_info.value.exit_code == 1
-    assert seeded == []
-    assert "did not start" in capsys.readouterr().err
-
-
-# ---------------- backoff for failed LLM jobs ----------------
 
 
 async def _run_story_and_plan(monkeypatch, store, retry_after):
