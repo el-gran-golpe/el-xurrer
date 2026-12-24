@@ -309,3 +309,60 @@ def test_push_preserves_the_story_tree_but_deletes_a_stray_file_outside_the_cont
         assert folders[folder_path].id not in service._files.deleted_ids
     for rel_path in local_manifest:
         assert files[rel_path].id not in service._files.deleted_ids
+
+
+def test_an_incremental_push_uploads_only_the_given_files_and_deletes_nothing(
+    sync, tmp_path, monkeypatch
+):
+    """`jobs serve` pushes only the files a tick changed: a file edited on
+    Drive since the last pull (different md5) must not be overwritten by the
+    stale local copy, and a file added on Drive must not be deleted."""
+    profile_dir = _write_base_profile(tmp_path, name="haru_profile")
+    arcs = profile_dir / "story" / "arcs"
+    arcs.mkdir(parents=True)
+    (arcs / "2026-10-05.json").write_text("{}", encoding="utf-8")
+    local_manifest = sync._build_local_manifest(tmp_path)
+    changed = Path("haru_profile/story/arcs/2026-10-05.json")
+
+    files = {
+        rel_path: RemoteFile(
+            id=f"id:{rel_path}",
+            path=rel_path,
+            name=rel_path.name,
+            parent_id="p",
+            md5_checksum="edited on drive",
+        )
+        for rel_path in local_manifest
+    }
+    added_on_drive = Path("haru_profile/story/arcs/2027-01-04.json")
+    files[added_on_drive] = RemoteFile(
+        id="id:added",
+        path=added_on_drive,
+        name=added_on_drive.name,
+        parent_id="p",
+        md5_checksum="new",
+    )
+    folders = {
+        folder: RemoteFolder(
+            id=f"id:{folder}", path=folder, name=folder.name, parent_id="p"
+        )
+        for folder in sync._all_parent_paths(set(files))
+    }
+    service = _RecordingService()
+    updated: list[str] = []
+    monkeypatch.setattr(
+        sync, "_update_remote_file", lambda svc, file_id, path: updated.append(file_id)
+    )
+    monkeypatch.setattr(
+        sync, "_create_remote_file", lambda svc, path, parent: updated.append(path)
+    )
+
+    sync._push_manifest(
+        service,
+        local_manifest,
+        RemoteIndex(folders=folders, files=files),
+        only={changed},
+    )
+
+    assert updated == [f"id:{changed}"]
+    assert service._files.deleted_ids == []

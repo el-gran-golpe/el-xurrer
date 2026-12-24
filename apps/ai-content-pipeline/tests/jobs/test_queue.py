@@ -1,8 +1,12 @@
 import asyncio
+import os
+import signal
+import time
 
 import pytest
 
 from ai_content_pipeline.jobs.queue import Job, Queue
+from ai_content_pipeline.jobs.serve import StopSignal
 
 
 @pytest.mark.asyncio
@@ -114,3 +118,82 @@ async def test_run_waits_for_jobs_enqueued_by_a_handler_fan_out():
     await queue.run()
 
     assert sorted(generated) == ["image-0", "image-1", "image-2"]
+
+
+@pytest.mark.asyncio
+async def test_once_stop_is_set_queued_jobs_are_left_and_the_running_one_finishes():
+    stop = asyncio.Event()
+    queue = Queue(stop=stop)
+    handled = []
+
+    async def handler(batch: list[Job]) -> None:
+        handled.append(batch[0].id)
+        stop.set()
+        await asyncio.sleep(0.01)
+        handled.append(f"{batch[0].id} finished")
+
+    queue.register("plan", handler, concurrency=1)
+    for i in range(3):
+        await queue.enqueue("plan", Job(id=f"plan-{i}"))
+
+    await asyncio.wait_for(queue.run(), timeout=1)
+
+    assert handled == ["plan-0", "plan-0 finished"]
+
+
+@pytest.mark.asyncio
+async def test_progress_is_reported_when_each_job_starts_and_ends():
+    beats = []
+    queue = Queue(on_progress=lambda: beats.append("beat"))
+
+    async def handler(batch: list[Job]) -> None:
+        beats.append(batch[0].id)
+
+    queue.register("plan", handler)
+    await queue.enqueue("plan", Job(id="plan-0"))
+    await queue.enqueue("plan", Job(id="plan-1"))
+
+    await queue.run()
+
+    assert beats == ["beat", "plan-0", "beat", "beat", "plan-1", "beat"]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_job_still_reports_progress_when_it_starts_and_ends():
+    beats = []
+    queue = Queue(on_progress=lambda: beats.append("beat"))
+
+    async def handler(batch: list[Job]) -> None:
+        raise RuntimeError("boom")
+
+    queue.register("plan", handler)
+    await queue.enqueue("plan", Job(id="plan-0"))
+
+    await queue.run()
+
+    assert beats == ["beat", "beat"]
+
+
+@pytest.mark.asyncio
+async def test_a_stop_signal_during_a_blocking_job_keeps_the_next_job_from_starting():
+    """Story and plan jobs block the event loop (synchronous LLM calls), and
+    the worker takes the next queued job without handing the loop back, so a
+    signal callback registered with the loop would only run too late."""
+    stop = StopSignal()
+    queue = Queue(stop=stop)
+    handled = []
+
+    async def handler(batch: list[Job]) -> None:
+        handled.append(batch[0].id)
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(0.01)  # still blocking the loop when the signal arrives
+
+    queue.register("story", handler, concurrency=1)
+    for i in range(3):
+        await queue.enqueue("story", Job(id=f"story-{i}"))
+
+    with stop.on_signals(signal.SIGTERM):
+        await asyncio.wait_for(queue.run(), timeout=1)
+
+    assert handled == ["story-0"]
+    assert stop.is_set()

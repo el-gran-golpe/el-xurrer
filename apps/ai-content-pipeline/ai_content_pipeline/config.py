@@ -66,6 +66,43 @@ class Settings(BaseSettings):
         default=Path("logs/runs"),
         validation_alias="JOBS_REPORT_DIR",
     )
+    # `jobs serve`: minutes between two ticks, and how many weeks each tick
+    # plans from the next Monday (the week in progress was planned when it
+    # was the next one, so 1 keeps this week and the next one covered).
+    serve_tick_minutes: int = Field(
+        default=15,
+        ge=1,
+        validation_alias="SERVE_TICK_MINUTES",
+    )
+    serve_weeks_ahead: int = Field(
+        default=1,
+        ge=1,
+        validation_alias="SERVE_WEEKS_AHEAD",
+    )
+    # `jobs serve`: minutes to wait before retrying a failed `story` (arc and
+    # chapter) or `plan` job, the two that call an LLM, so a broken step does
+    # not spend LLM quota on every tick.
+    failed_llm_job_retry_minutes: int = Field(
+        default=60,
+        ge=0,
+        validation_alias="FAILED_LLM_JOB_RETRY_MINUTES",
+    )
+    # `jobs serve`: minutes a tick may go without any job starting or ending
+    # before the process exits so the container restarts it, so a call that
+    # never returns cannot block the service. Longer than any single job.
+    serve_stall_minutes: int = Field(
+        default=60,
+        ge=1,
+        validation_alias="SERVE_STALL_MINUTES",
+    )
+    # `jobs serve`: minutes between two Google Drive pulls (it also pulls at
+    # startup), so a hand edit made on Drive reaches the service within this
+    # time. It pushes only after a tick that changed a synced file.
+    drive_pull_interval_minutes: int = Field(
+        default=60,
+        ge=1,
+        validation_alias="DRIVE_PULL_INTERVAL_MINUTES",
+    )
     # How long a provider's model catalog and capabilities cache are considered fresh.
     model_cache_ttl_hours: int = Field(
         default=24,

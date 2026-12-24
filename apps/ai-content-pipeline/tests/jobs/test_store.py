@@ -548,3 +548,20 @@ def test_publications_table_is_added_to_an_existing_db_without_touching_jobs(
     assert reopened.status("plan:haru:meta:2026-10-12") is JobStatus.PENDING
     reopened.mark_published("haru", Platform.META, "2026-10-12", "day_1")
     assert reopened.published_days("haru", Platform.META, "2026-10-12") == {"day_1"}
+
+
+def test_fail_running_marks_only_running_jobs_failed_and_returns_them():
+    store = _store()
+    for job_id in ("a", "b", "c"):
+        store.create(job_id, JobType.PLAN, "haru", Platform.META)
+    store.mark_running("a")
+    store.mark_running("b")
+    store.mark_done("b")
+
+    failed = store.fail_running("no progress for 1:00:00")
+
+    assert failed == ["a"]
+    assert store.status("a") == JobStatus.FAILED
+    assert store.status("b") == JobStatus.DONE
+    assert store.status("c") == JobStatus.PENDING
+    assert store.all_jobs()[0]["error"] == "no progress for 1:00:00"

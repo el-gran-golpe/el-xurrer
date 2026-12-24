@@ -1,3 +1,4 @@
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 import hashlib
@@ -84,8 +85,14 @@ class GoogleDriveSync:
 
         logger.success("Google Drive → Local sync complete: {}", dest)
 
-    def push(self, src: Path) -> None:
-        """Upload the validated managed files from the local resources root to Drive."""
+    def push(self, src: Path, only: Collection[Path] | None = None) -> None:
+        """
+        Upload the validated managed files from the local resources root to
+        Drive. With `only` (paths relative to `src`), an incremental push:
+        it uploads just those files and deletes nothing, so it can neither
+        overwrite a file edited on Drive since the last pull nor remove one
+        added there.
+        """
         if self._sync_disabled("push", "Drive left untouched"):
             return
         self._refuse_non_default_root(src, "push")
@@ -94,7 +101,7 @@ class GoogleDriveSync:
 
         local_manifest = self._build_local_manifest(src)
         remote_index = self._build_remote_index(service, self.folder_id)
-        self._push_manifest(service, local_manifest, remote_index)
+        self._push_manifest(service, local_manifest, remote_index, only=only)
 
         logger.success("Local → Google Drive sync complete: {}", src)
 
@@ -512,6 +519,17 @@ class GoogleDriveSync:
         service,
         local_manifest: dict[Path, Path],
         remote_index: RemoteIndex,
+        only: Collection[Path] | None = None,
+    ) -> None:
+        if only is None:
+            self._delete_outside_contract(service, local_manifest, remote_index)
+        self._upload_changed(service, local_manifest, remote_index, only)
+
+    def _delete_outside_contract(
+        self,
+        service,
+        local_manifest: dict[Path, Path],
+        remote_index: RemoteIndex,
     ) -> None:
         local_profile_names = {path.parts[0] for path in local_manifest}
         keep_files = set(local_manifest)
@@ -574,6 +592,13 @@ class GoogleDriveSync:
                 "Deleted remote folder outside sync contract: {}", remote_folder.path
             )
 
+    def _upload_changed(
+        self,
+        service,
+        local_manifest: dict[Path, Path],
+        remote_index: RemoteIndex,
+        only: Collection[Path] | None,
+    ) -> None:
         folder_cache = {Path(): self.folder_id, Path("."): self.folder_id}
         folder_cache.update(
             {folder.path: folder.id for folder in remote_index.folders.values()}
@@ -581,6 +606,8 @@ class GoogleDriveSync:
 
         uploads: list[tuple[Path, Path, RemoteFile | None]] = []
         for rel_path, local_path in sorted(local_manifest.items()):
+            if only is not None and rel_path not in only:
+                continue
             remote_file: RemoteFile | None = remote_index.files.get(rel_path)
             local_md5 = self._local_md5(local_path)
             if remote_file and remote_file.md5_checksum == local_md5:

@@ -61,6 +61,7 @@ def main_callback(ctx: typer.Context):
     if len(sys.argv) >= 3 and (sys.argv[1], sys.argv[2]) in {
         ("all", "run_all"),
         ("jobs", "run"),
+        ("jobs", "serve"),
     }:
         configure_run_all_logging()
 

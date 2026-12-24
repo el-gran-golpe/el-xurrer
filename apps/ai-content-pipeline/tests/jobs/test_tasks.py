@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -766,6 +767,7 @@ async def test_run_schedule_uploads_that_profile_and_platform(
             "publisher": "publisher-cls",
             "weeks": {WEEK},
             "job_store": store,
+            "wait_for_upload_time": True,
         }
     ]
     assert store.status(job_id) is JobStatus.DONE
@@ -1526,6 +1528,281 @@ async def test_a_replanned_week_skips_the_days_it_already_published(profile, sto
     await tasks.run_schedule(job, store, publisher=FakeMetaPublisher, run_id="run1")
 
     assert FakeMetaPublisher.captions == ["caption 2"]
+
+
+# ---------------- schedule without waiting for future days ----------------
+
+FUTURE = "2999-01-01T10:00:00Z"
+PAST = "2000-01-01T10:00:00Z"
+
+
+def _set_upload_time(profile, platform, week, day, upload_time):
+    folder = tasks._publications_dir(profile, platform) / week / f"day_{day}"
+    (folder / "upload_times.txt").write_text(upload_time, encoding="utf-8")
+
+
+def _never_sleep_until_a_future_day(monkeypatch):
+    async def never_sleep(self, scheduled):
+        assert scheduled <= datetime.now(scheduled.tzinfo), "slept for a future day"
+
+    monkeypatch.setattr(tasks.PostingScheduler, "_wait_for_time", never_sleep)
+
+
+@pytest.mark.asyncio
+async def test_without_waiting_a_schedule_publishes_due_days_and_stays_pending(
+    profile, store, monkeypatch
+):
+    FakeMetaPublisher.captions = []
+    _never_sleep_until_a_future_day(monkeypatch)
+    _write_days(profile, Platform.META, WEEK, 3)
+    _set_upload_time(profile, Platform.META, WEEK, 3, FUTURE)
+    job = _schedule_job(profile)
+    store.create(job.id, JobType.SCHEDULE, profile.name, Platform.META)
+
+    await tasks.run_schedule(
+        job,
+        store,
+        publisher=FakeMetaPublisher,
+        run_id="run1",
+        wait_for_upload_time=False,
+    )
+
+    assert FakeMetaPublisher.captions == ["caption 1", "caption 2"]
+    assert store.status(job.id) is JobStatus.PENDING
+    assert store.publication_status(profile.name, Platform.META, WEEK, "day_3") is None
+    assert _events(store, JobType.SCHEDULE) == []
+
+    # A later run, once the last day is due, publishes only that day.
+    _set_upload_time(profile, Platform.META, WEEK, 3, PAST)
+    await tasks.run_schedule(
+        job,
+        store,
+        publisher=FakeMetaPublisher,
+        run_id="run2",
+        wait_for_upload_time=False,
+    )
+
+    assert FakeMetaPublisher.captions == ["caption 1", "caption 2", "caption 3"]
+    assert store.status(job.id) is JobStatus.DONE
+    assert [e["kind"] for e in store.events_for_run("run2")] == ["schedule_done"]
+
+
+@pytest.mark.asyncio
+async def test_without_waiting_a_failed_due_day_still_fails_the_schedule(
+    profile, store, monkeypatch
+):
+    class FailingMetaPublisher:
+        def __init__(self, profile):
+            pass
+
+        async def upload_publication(self, image_paths, caption, upload_time):
+            raise RuntimeError("meta is down")
+
+    _never_sleep_until_a_future_day(monkeypatch)
+    _write_days(profile, Platform.META, WEEK, 2)
+    _set_upload_time(profile, Platform.META, WEEK, 2, FUTURE)
+    job = _schedule_job(profile)
+    store.create(job.id, JobType.SCHEDULE, profile.name, Platform.META)
+
+    with pytest.raises(tasks.PublicationIncomplete):
+        await tasks.run_schedule(
+            job,
+            store,
+            publisher=FailingMetaPublisher,
+            run_id="run1",
+            wait_for_upload_time=False,
+        )
+
+    assert store.status(job.id) is JobStatus.FAILED
+    events = _events(store, JobType.SCHEDULE)
+    assert [e["kind"] for e in events] == ["schedule_failed"]
+    assert "day_1, day_2" in events[0]["detail"]["error"]
+
+
+@pytest.mark.asyncio
+async def test_by_default_a_schedule_still_waits_for_each_upload_time(
+    profile, store, monkeypatch
+):
+    FakeMetaPublisher.captions = []
+    waited: list[datetime] = []
+
+    async def record_wait(self, scheduled):
+        waited.append(scheduled)
+
+    monkeypatch.setattr(tasks.PostingScheduler, "_wait_for_time", record_wait)
+    _write_days(profile, Platform.META, WEEK, 2)
+    _set_upload_time(profile, Platform.META, WEEK, 2, FUTURE)
+    job = _schedule_job(profile)
+    store.create(job.id, JobType.SCHEDULE, profile.name, Platform.META)
+
+    await tasks.run_schedule(job, store, publisher=FakeMetaPublisher, run_id="run1")
+
+    assert FakeMetaPublisher.captions == ["caption 1", "caption 2"]
+    assert [w.year for w in waited] == [2000, 2999]
+    assert store.status(job.id) is JobStatus.DONE
+
+
+@pytest.mark.asyncio
+async def test_without_waiting_a_failed_fanvue_week_still_fails(
+    profile, store, monkeypatch
+):
+    """Fanvue sends the whole week at once, so its future days missing means
+    the upload failed, not that they are waiting for their time."""
+
+    class BrokenScheduler:
+        def __init__(self, **kwargs):
+            pass
+
+        async def upload(self) -> None:
+            pass  # e.g. the Fanvue API was down: nothing got published
+
+    monkeypatch.setattr(tasks, "PostingScheduler", BrokenScheduler)
+    _write_days(profile, Platform.FANVUE, WEEK, 2, upload_time=FUTURE)
+    job = _schedule_job(profile, Platform.FANVUE)
+    store.create(job.id, JobType.SCHEDULE, profile.name, Platform.FANVUE)
+
+    with pytest.raises(tasks.PublicationIncomplete):
+        await tasks.run_schedule(
+            job,
+            store,
+            publisher="publisher-cls",
+            run_id="run1",
+            wait_for_upload_time=False,
+        )
+
+    assert store.status(job.id) is JobStatus.FAILED
+    assert [e["kind"] for e in _events(store, JobType.SCHEDULE)] == ["schedule_failed"]
+
+
+@pytest.mark.asyncio
+async def test_a_day_that_becomes_due_during_the_run_waits_instead_of_failing(
+    profile, store, monkeypatch
+):
+    """The run decides what is due once, when it starts: a day whose time
+    arrives while earlier days upload is left for the next run, not
+    counted as a failure."""
+    _write_days(profile, Platform.META, WEEK, 1)
+    soon = datetime.now(timezone.utc) + timedelta(seconds=1)
+    _set_upload_time(profile, Platform.META, WEEK, 1, soon.isoformat())
+
+    class SlowScheduler:
+        def __init__(self, **kwargs):
+            pass
+
+        async def upload(self) -> None:
+            # Day 1 was not due when the run started, so nothing is posted;
+            # by the time the run checks the week, it is.
+            while datetime.now(timezone.utc) <= soon:
+                await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(tasks, "PostingScheduler", SlowScheduler)
+    job = _schedule_job(profile)
+    store.create(job.id, JobType.SCHEDULE, profile.name, Platform.META)
+
+    await tasks.run_schedule(
+        job,
+        store,
+        publisher="publisher-cls",
+        run_id="run1",
+        wait_for_upload_time=False,
+    )
+
+    assert store.status(job.id) is JobStatus.PENDING
+    assert _events(store, JobType.SCHEDULE) == []
+
+
+# ---------------- re-enqueueing the in-progress week's schedule ----------------
+
+WEDNESDAY = date(2026, 12, 16)
+THIS_MONDAY = "2026-12-14"
+LAST_MONDAY = "2026-12-07"
+
+
+@pytest.mark.asyncio
+async def test_unfinished_schedules_of_the_week_in_progress_are_enqueued_again(
+    profile, store
+):
+    meta_id = tasks.schedule_job_id(profile, Platform.META, THIS_MONDAY)
+    fanvue_id = tasks.schedule_job_id(profile, Platform.FANVUE, THIS_MONDAY)
+    last_week_id = tasks.schedule_job_id(profile, Platform.META, LAST_MONDAY)
+    store.create(meta_id, JobType.SCHEDULE, profile.name, Platform.META, "plan-a")
+    store.mark_failed(meta_id, "meta is down")
+    store.create(fanvue_id, JobType.SCHEDULE, profile.name, Platform.FANVUE, "plan-b")
+    store.mark_running(fanvue_id)
+    store.create(last_week_id, JobType.SCHEDULE, profile.name, Platform.META, "x")
+    store.mark_failed(last_week_id, "old failure")
+    queue = FakeQueue()
+
+    await tasks.enqueue_current_week_schedules([profile], store, queue, WEDNESDAY)
+
+    assert sorted(queue.ids(JobType.SCHEDULE)) == sorted([meta_id, fanvue_id])
+    payloads = [job.payload for _, job in queue.enqueued]
+    assert {(p.platform, p.week) for p in payloads} == {
+        (Platform.META, THIS_MONDAY),
+        (Platform.FANVUE, THIS_MONDAY),
+    }
+    assert store.status(meta_id) is JobStatus.PENDING
+    assert store.params_hash(meta_id) == "plan-a"
+    assert store.status(last_week_id) is JobStatus.FAILED
+
+
+@pytest.mark.asyncio
+async def test_done_or_never_planned_schedules_are_not_enqueued_again(profile, store):
+    meta_id = tasks.schedule_job_id(profile, Platform.META, THIS_MONDAY)
+    store.create(meta_id, JobType.SCHEDULE, profile.name, Platform.META, "plan-a")
+    store.mark_done(meta_id)
+    queue = FakeQueue()
+
+    await tasks.enqueue_current_week_schedules([profile], store, queue, WEDNESDAY)
+
+    assert queue.enqueued == []
+    assert store.status(meta_id) is JobStatus.DONE
+
+
+@pytest.mark.asyncio
+async def test_on_a_monday_the_week_in_progress_is_left_to_the_planning_chain(
+    profile, store
+):
+    """On Monday the planning target week is the week that starts today, so
+    its `schedule` is enqueued by its own story -> plan -> images chain;
+    enqueueing it here too would run two `schedule` jobs for one week."""
+    meta_id = tasks.schedule_job_id(profile, Platform.META, THIS_MONDAY)
+    store.create(meta_id, JobType.SCHEDULE, profile.name, Platform.META, "plan-a")
+    store.mark_failed(meta_id, "meta is down")
+    queue = FakeQueue()
+
+    await tasks.enqueue_current_week_schedules(
+        [profile], store, queue, date.fromisoformat(THIS_MONDAY)
+    )
+
+    assert queue.enqueued == []
+
+
+@pytest.mark.asyncio
+async def test_a_planned_week_in_progress_without_a_schedule_resumes_its_images(
+    profile, store
+):
+    """ComfyUI down through Monday: the week was planned the week before but
+    its images never finished, so its `schedule` (enqueued only once every
+    image exists) has no row yet, and from Tuesday on the planning chain
+    targets the next week. Enqueueing its `plan` again reuses the saved plan
+    (a started week is never re-planned) and fans out only the missing
+    images. A week never planned, or whose plan failed, is left alone."""
+    meta_plan = tasks.plan_job_id(profile, Platform.META, THIS_MONDAY)
+    fanvue_plan = tasks.plan_job_id(profile, Platform.FANVUE, THIS_MONDAY)
+    store.create(meta_plan, JobType.PLAN, profile.name, Platform.META, "plan-a")
+    store.mark_done(meta_plan)
+    store.create(fanvue_plan, JobType.PLAN, profile.name, Platform.FANVUE, "plan-b")
+    store.mark_failed(fanvue_plan, "model said no")
+    queue = FakeQueue()
+
+    await tasks.enqueue_current_week_schedules([profile], store, queue, WEDNESDAY)
+
+    assert queue.ids(JobType.PLAN) == [meta_plan]
+    assert queue.ids(JobType.SCHEDULE) == []
+    (job,) = [job for _, job in queue.enqueued]
+    assert (job.payload.platform, job.payload.week) == (Platform.META, THIS_MONDAY)
+    assert store.status(meta_plan) is JobStatus.DONE
 
 
 # ---------------- seed_publications (temporary, removed after the first deploy) ----------------
