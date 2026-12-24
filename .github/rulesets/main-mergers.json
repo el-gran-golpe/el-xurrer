@@ -4,7 +4,7 @@
   "enforcement": "active",
   "conditions": {"ref_name": {"include": ["refs/heads/main"], "exclude": []}},
   "bypass_actors": [
-    {"actor_type": "Team", "actor_id": 20998644, "bypass_mode": "pull_request"}
+    {"actor_type": "Team", "actor_id": 20998644, "bypass_mode": "exempt"}
   ],
   "rules": [{"type": "update"}]
 }
