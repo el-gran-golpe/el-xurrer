@@ -1,3 +1,4 @@
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
@@ -12,7 +13,7 @@ from ai_content_pipeline.llm.review import TextReviewer, Verdict, to_json
 from ai_content_pipeline.llm.routing.model_router import ModelRouter
 from ai_content_pipeline.llm.utils.utils import planning_week_start
 from ai_content_pipeline.domain.types import Platform, PlatformProfile, Profile
-from ai_content_pipeline.domain.plans import WeekPlan
+from ai_content_pipeline.domain.plans import DAYS_PER_WEEK, DayPlan, WeekPlan
 from ai_content_pipeline.planning.story_manager import StoryManager
 from ai_content_pipeline.profiles.repository import ProfileRepository
 
@@ -39,6 +40,12 @@ _PLATFORM_CHECKS = {
     "sexual content and no explicit language in any caption or image "
     "description.",
 }
+# Added when the plan keeps days already published: those were planned from
+# earlier inputs and cannot change, so they must not fail the plan.
+_KEPT_DAYS_CHECK = (
+    "judge only the days the context asks to write: the days it lists as "
+    "already published are fixed, even where they differ from the storyline."
+)
 
 
 @dataclass(frozen=True)
@@ -76,6 +83,36 @@ class PlanningFailedError(ValueError):
     def __init__(self, message: str, invalid_attempts: list[str]):
         super().__init__(message)
         self.invalid_attempts = invalid_attempts
+
+
+def _numbers(days: list[int]) -> str:
+    """`[1, 2, 3]` -> `"1, 2 and 3"`."""
+    text = [str(day) for day in days]
+    return text[0] if len(text) == 1 else f"{', '.join(text[:-1])} and {text[-1]}"
+
+
+def kept_days_section(kept_days: list[DayPlan]) -> str:
+    """
+    What a partial plan adds to the storyline: the days of the week that are
+    already published, verbatim, and which day numbers to write around them.
+    The instruction lives here, in code, so every profile's prompts get it
+    without editing their files; whatever the reply says about a kept day is
+    ignored anyway (`PlanningManager._generate_valid_plan`).
+    """
+    kept = sorted(kept_days, key=lambda day: day.day)
+    kept_numbers = [day.day for day in kept]
+    missing = [n for n in range(1, DAYS_PER_WEEK + 1) if n not in kept_numbers]
+    days_json = json.dumps(
+        [day.model_dump() for day in kept], ensure_ascii=False, indent=2
+    )
+    return (
+        f"## Days already published\nDays {_numbers(kept_numbers)} of this week "
+        "are already published (or about to be) and stay exactly as they "
+        f"are:\n{days_json}\n\n"
+        f"## Days to write\nWrite only days {_numbers(missing)} of this week, "
+        "continuing from the published days above and consistent with them. "
+        "Any other day in your answer is ignored."
+    )
 
 
 def build_previous_storyline(
@@ -143,8 +180,18 @@ class PlanningManager:
         refresh_model_cache: bool = False,
         target_week: date | None = None,
         before_save: Callable[[WeekPlan, "PlanOutcome"], object] | None = None,
+        kept_days: list[DayPlan] | None = None,
     ):
         self.template_profiles = template_profiles
+        # Days of the week already published (a started week planned again,
+        # `jobs/tasks.py:run_plan`): given to the model as fixed context and
+        # saved as they are; the model writes only the other days.
+        self.kept_days = kept_days or []
+        if {day.day for day in self.kept_days} >= set(range(1, DAYS_PER_WEEK + 1)):
+            raise ValueError(
+                "Nothing to plan: every day of the week is kept (a week whose "
+                "days are all out is frozen, not planned again)"
+            )
         # Called with each generated plan right before it is saved, so the
         # jobs DAG can ask for its approval first: if asking fails, nothing
         # is saved.
@@ -189,6 +236,8 @@ class PlanningManager:
                 self.use_initial_conditions,
                 week_key,
             )
+            if self.kept_days:
+                previous_storyline += "\n\n" + kept_days_section(self.kept_days)
             logger.info(
                 "Target week for {} {}: {}",
                 profile.name,
@@ -251,6 +300,7 @@ class PlanningManager:
         or a `PlanningFailedError` carrying every attempt's error.
         """
         pinned_corrections: list[str] = []
+        kept = {day.day: day for day in self.kept_days}
 
         def parse(reply: dict) -> WeekPlan:
             plan = WeekPlan.from_planning_dict(reply)
@@ -258,7 +308,15 @@ class PlanningManager:
             # target week we asked for is authoritative, not whatever key
             # the model replied with.
             plan.week = week_key
-            corrections = plan.pin_to_week(self.target_week)
+            if kept:
+                # The kept days go in as they are, whatever the reply wrote
+                # for them; the plan is then checked as a whole.
+                plan.days = sorted(
+                    [day.model_copy(deep=True) for day in kept.values()]
+                    + [day for day in plan.days if day.day not in kept],
+                    key=lambda day: day.day,
+                )
+            corrections = plan.pin_to_week(self.target_week, fixed_days=kept)
             pinned_corrections[:] = corrections
             for correction in corrections:
                 logger.warning(
@@ -282,6 +340,8 @@ class PlanningManager:
                 for platform, check in _PLATFORM_CHECKS.items()
                 if platform is self.platform_name
             ]
+            if kept:
+                checks.append(_KEPT_DAYS_CHECK)
 
             def review(plan: WeekPlan) -> Verdict:
                 return reviewer.review(

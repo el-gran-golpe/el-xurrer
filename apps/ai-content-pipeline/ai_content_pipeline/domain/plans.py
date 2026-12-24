@@ -1,5 +1,5 @@
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any
+from typing import Any, Collection
 
 from pydantic import BaseModel, field_validator
 
@@ -62,7 +62,9 @@ class WeekPlan(BaseModel):
     def to_planning_dict(self) -> dict[str, Any]:
         return {self.week: [day.model_dump() for day in self.days]}
 
-    def pin_to_week(self, week_start: date) -> list[str]:
+    def pin_to_week(
+        self, week_start: date, fixed_days: Collection[int] = ()
+    ) -> list[str]:
         """
         Enforces one publication day per calendar day: day N's posts go out on
         `week_start + (N - 1)`, keeping the time of day the model chose. Models
@@ -74,6 +76,9 @@ class WeekPlan(BaseModel):
         least one post: that is content the code cannot invent, so the `plan`
         job fails and is re-planned on the next run. Returns one message per
         upload_time it changed, for the caller to log.
+
+        `fixed_days` (day numbers) are checked like the others but keep their
+        upload_times: they were already published at those times.
         """
         day_numbers = sorted(day.day for day in self.days)
         if day_numbers != list(range(1, DAYS_PER_WEEK + 1)):
@@ -86,6 +91,8 @@ class WeekPlan(BaseModel):
 
         corrections: list[str] = []
         for day in self.days:
+            if day.day in fixed_days:
+                continue
             day_date = week_start + timedelta(days=day.day - 1)
             for post in day.posts:
                 pinned = datetime.combine(day_date, _time_of_day(post.upload_time))
