@@ -19,6 +19,24 @@ _NOTICE_COLUMNS_ADDED = {
 }
 # Approval columns added after the table was first created.
 _APPROVAL_COLUMNS_ADDED = {"veto_until": "TEXT"}
+# Tables whose CHECK constraint gained a value after they first shipped: the
+# newest value (a DB whose table lacks it is rebuilt, see `_prepare_schema`)
+# and the columns copied across.
+_REBUILT_TABLES = {
+    "jobs": (
+        "'story'",
+        "id, type, profile, platform, status, attempts, error, params_hash",
+    ),
+    "job_events": (
+        "'plan_partial'",
+        "id, run_id, job_id, type, profile, platform, week, kind, detail, created_at",
+    ),
+    "publications": (
+        "'outdated'",
+        "profile, platform, week, day, status, platform_post_id, attempts, error, "
+        "note, updated_at",
+    ),
+}
 # Telegram only lets a bot delete messages younger than 48 hours, so a sent
 # photo is deleted at the latest this long after it was sent.
 PHOTO_MAX_AGE = timedelta(hours=47)
@@ -51,6 +69,9 @@ class PublicationStatus(str, Enum):
     PUBLISHING = "publishing"
     PUBLISHED = "published"
     FAILED = "failed"
+    # On Fanvue already, but a re-plan of its week replaced it: the next
+    # `schedule` updates its post (the id is kept) instead of a second one.
+    OUTDATED = "outdated"
 
 
 class JobEventKind(str, Enum):
@@ -68,6 +89,9 @@ class JobEventKind(str, Enum):
     # A `plan` already `done` whose week has started (Monday <= today) is
     # never re-planned, even if its resume hash changed.
     PLAN_FROZEN = "plan_frozen"
+    # A started week planned again only for the days that can still change
+    # (the others are published), with both lists in its detail.
+    PLAN_PARTIAL = "plan_partial"
     WEEK_NOT_ENQUEUED = "week_not_enqueued"
     IMAGE_GENERATED = "image_generated"
     IMAGE_REUSED = "image_reused"
@@ -114,44 +138,57 @@ class JobStore:
     def _prepare_schema(self) -> None:
         """
         Creates the schema if missing, upgrading an existing DB in place
-        first if needed. SQLite cannot ALTER a CHECK constraint, so a `jobs`
-        (or `job_events`) table created before the 'story' job type and
-        nullable `platform` existed is rebuilt: renamed out of the way here,
-        recreated by `schema.sql` below (its name is free again), then its
-        rows are copied over and the renamed table is dropped. A fresh DB, or
-        one already on the current shape, skips straight to `executescript`.
+        first if needed. SQLite cannot ALTER a CHECK constraint, so a table
+        whose constraint lacks the newest value it allows (`_REBUILT_TABLES`:
+        `jobs` before the 'story' type and nullable `platform`, `job_events`
+        before the 'plan_partial' kind, `publications` before the 'outdated'
+        status) is rebuilt in a single transaction: renamed out of the way,
+        recreated by `schema.sql` (its name is free again), then its rows are
+        copied over and the renamed table is dropped; a failure rolls all of
+        it back. A fresh DB, or one already on the current shape, only runs
+        `schema.sql`.
         """
-        migrate_jobs = self._needs_migration("jobs")
-        migrate_events = self._needs_migration("job_events")
-        if migrate_jobs:
-            logger.warning(
-                "Upgrading jobs DB schema: jobs.type now allows 'story' and "
-                "platform is nullable"
-            )
-            self._conn.execute("ALTER TABLE jobs RENAME TO jobs_old")
-        if migrate_events:
-            self._conn.execute("ALTER TABLE job_events RENAME TO job_events_old")
-
-        self._conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
+        schema = _SCHEMA_PATH.read_text(encoding="utf-8")
+        rebuilt = [
+            table
+            for table, (marker, _) in _REBUILT_TABLES.items()
+            if self._needs_migration(table, marker)
+        ]
+        if not rebuilt:
+            self._conn.executescript(schema)
+        else:
+            for table in rebuilt:
+                logger.warning(
+                    "Upgrading jobs DB schema: rebuilding {} for its new CHECK "
+                    "constraint",
+                    table,
+                )
+            # One transaction: a run that failed or died after renaming a
+            # table must not leave an empty one in its place, e.g. a
+            # `publications` that no longer knows what was published.
+            script = ["BEGIN;"]
+            script += [f"ALTER TABLE {t} RENAME TO {t}_old;" for t in rebuilt]
+            script.append(schema)
+            for table in rebuilt:
+                columns = _REBUILT_TABLES[table][1]
+                script.append(
+                    f"INSERT INTO {table} ({columns}) "
+                    f"SELECT {columns} FROM {table}_old;"
+                )
+                script.append(f"DROP TABLE {table}_old;")
+            # A renamed table takes its indexes along, so the `CREATE INDEX IF
+            # NOT EXISTS` above found their names taken; with the old tables
+            # gone, the same script now creates them on the new ones.
+            script.append(schema)
+            script.append("COMMIT;")
+            try:
+                self._conn.executescript("\n".join(script))
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
         self._add_missing_columns("notices", _NOTICE_COLUMNS_ADDED)
         self._add_missing_columns("approvals", _APPROVAL_COLUMNS_ADDED)
-
-        if migrate_jobs:
-            self._conn.execute(
-                "INSERT INTO jobs (id, type, profile, platform, status, "
-                "attempts, error, params_hash) "
-                "SELECT id, type, profile, platform, status, attempts, error, "
-                "params_hash FROM jobs_old"
-            )
-            self._conn.execute("DROP TABLE jobs_old")
-        if migrate_events:
-            self._conn.execute(
-                "INSERT INTO job_events (id, run_id, job_id, type, profile, "
-                "platform, week, kind, detail, created_at) "
-                "SELECT id, run_id, job_id, type, profile, platform, week, "
-                "kind, detail, created_at FROM job_events_old"
-            )
-            self._conn.execute("DROP TABLE job_events_old")
 
     def _add_missing_columns(self, table: str, columns: dict[str, str]) -> None:
         """Adds to an existing `table` the nullable `columns` (name -> SQL
@@ -163,16 +200,17 @@ class JobStore:
                 logger.warning("Upgrading jobs DB schema: adding {}.{}", table, name)
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
 
-    def _needs_migration(self, table: str) -> bool:
-        """True when `table` exists but predates the 'story' job type (its
-        CHECK constraint does not mention it yet). False for a table that
-        does not exist at all — `schema.sql`'s own `CREATE TABLE IF NOT
-        EXISTS` creates it fresh, already in the current shape."""
+    def _needs_migration(self, table: str, marker: str) -> bool:
+        """True when `table` exists but predates `marker`, the newest value of
+        its CHECK constraint (its stored `CREATE TABLE` does not mention it
+        yet). False for a table that does not exist at all — `schema.sql`'s
+        own `CREATE TABLE IF NOT EXISTS` creates it fresh, already in the
+        current shape."""
         row = self._conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
             (table,),
         ).fetchone()
-        return row is not None and "'story'" not in row[0]
+        return row is not None and marker not in row[0]
 
     def close(self) -> None:
         self._conn.close()
@@ -397,6 +435,33 @@ class JobStore:
         self._upsert_publication(
             profile, platform, week, day, PublicationStatus.FAILED, error=error
         )
+
+    def mark_outdated(
+        self, profile: str, platform: Platform, week: str, day: str
+    ) -> bool:
+        """
+        A re-plan replaced a day already on the platform: it leaves
+        `published_days`, so the next `schedule` takes it again, and keeps its
+        post id, so `PostingScheduler` updates that post instead of creating a
+        second one. Only a `published` day with a post id changes (one
+        recorded without an id cannot be updated); returns whether it did.
+        """
+        cursor = self._conn.execute(
+            "UPDATE publications SET status = ?, updated_at = ? "
+            "WHERE profile = ? AND platform = ? AND week = ? AND day = ? "
+            "AND status = ? AND platform_post_id IS NOT NULL",
+            (
+                PublicationStatus.OUTDATED.value,
+                _now(),
+                profile,
+                platform.value,
+                week,
+                day,
+                PublicationStatus.PUBLISHED.value,
+            ),
+        )
+        self._conn.commit()
+        return cursor.rowcount > 0
 
     def _upsert_publication(
         self,
@@ -992,6 +1057,17 @@ class JobStore:
                 }
             )
         return results
+
+    def unfinished_jobs(self, prefix: str) -> list[str]:
+        """Ids starting with `prefix` of the jobs not `done` yet, sorted."""
+        return [
+            row[0]
+            for row in self._conn.execute(
+                "SELECT id FROM jobs WHERE id LIKE ? ESCAPE '\\' AND status != ? "
+                "ORDER BY id",
+                (_like_prefix(prefix), JobStatus.DONE.value),
+            )
+        ]
 
     def all_jobs(self) -> list[dict[str, Any]]:
         """Every DAG node's latest status, for `jobs status`'s overview."""

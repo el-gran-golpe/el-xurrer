@@ -13,10 +13,12 @@
 --                to JobStore.finish_run
 --   publications.status <-> PublicationStatus (jobs/store.py)
 --
--- `JobStore` rebuilds `jobs`/`job_events` (via rename -> recreate -> copy ->
--- drop) whenever it opens a DB whose `jobs` table predates the 'story' type,
--- since SQLite cannot ALTER a CHECK constraint in place. See
--- `JobStore._prepare_schema`.
+-- SQLite cannot ALTER a CHECK constraint in place, so `JobStore` rebuilds a
+-- table (rename -> recreate -> copy -> drop) whenever it opens a DB whose
+-- table predates the newest value of its constraint: `jobs` without the
+-- 'story' type, `job_events` without the 'plan_partial' kind, `publications`
+-- without the 'outdated' status. See `JobStore._prepare_schema`; a new value
+-- in one of these constraints needs its marker updated there.
 
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,
@@ -69,6 +71,7 @@ CREATE TABLE IF NOT EXISTS job_events (
         'plan_failed',
         'plan_attempt_invalid',
         'plan_frozen',
+        'plan_partial',
         'week_not_enqueued',
         'image_generated',
         'image_reused',
@@ -97,12 +100,15 @@ CREATE INDEX IF NOT EXISTS idx_job_events_run_id ON job_events (run_id);
 -- `publishing` is written right before the API call and `published`/`failed`
 -- right after, so a process killed in between leaves `publishing`, which is
 -- retried (at least once: a small chance of a duplicate over a lost post).
+-- `outdated` is a day already on Fanvue that a re-plan of its week replaced:
+-- it keeps its post id, and the next `schedule` updates that post instead of
+-- creating a second one.
 CREATE TABLE IF NOT EXISTS publications (
     profile TEXT NOT NULL,
     platform TEXT NOT NULL CHECK (platform IN ('meta', 'fanvue')),
     week TEXT NOT NULL,
     day TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('publishing', 'published', 'failed')),
+    status TEXT NOT NULL CHECK (status IN ('publishing', 'published', 'failed', 'outdated')),
     -- Meta's Instagram media id or Fanvue's post uuid; NULL when unknown
     -- (e.g. a day recorded by the temporary `jobs seed-publications`).
     platform_post_id TEXT,
