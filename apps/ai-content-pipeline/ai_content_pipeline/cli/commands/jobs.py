@@ -931,7 +931,7 @@ def status(
         ]
         typer.echo("Current state:\n")
         typer.echo(report.render_overview(report.build_overview_rows(overview_jobs)))
-        if store.pending_approvals():
+        if approvals.anything_pending(store):
             typer.echo("")
             typer.echo(approvals.pending_text(store))
     finally:

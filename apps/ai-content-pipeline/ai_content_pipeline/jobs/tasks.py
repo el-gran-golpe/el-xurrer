@@ -260,6 +260,21 @@ async def run_plan(
     # images, so none of it was published.
     plan_slot = approvals.plan_subject(platform, week)
     rejected = approvals.is_rejected(store, approvals.PLAN, profile.name, plan_slot)
+    # Days rejected (or vetoed) and written again: `run_schedule` held the
+    # whole week while the new days waited, so a plan made before they were
+    # approved is planned again from them, even once started, while none of
+    # the week is out. Once planned from them, the week freezes as usual.
+    days = store.latest_approval(approvals.CHAPTER_WEEK, profile.name, week)
+    planned_at = store.last_event_at(job.id, [JobEventKind.PLAN_DONE])
+    days_replaced = (
+        days is not None
+        and days["status"] == approvals.ApprovalStatus.APPROVED.value
+        and store.last_rejected_approval_id(approvals.CHAPTER_WEEK, profile.name, week)
+        is not None
+        and planned_at is not None
+        and planned_at < datetime.fromisoformat(days["decided_at"])
+        and not store.published_days(profile.name, platform, week)
+    )
 
     # Frozen weeks: a `plan` already `done` whose Monday has already arrived
     # is never re-planned, even if its hash changed — the week has already
@@ -269,6 +284,7 @@ async def run_plan(
     # unchanged hash is not "frozen", just reused like any other done week.
     frozen = (
         not rejected
+        and not days_replaced
         and store.status(job.id) is JobStatus.DONE
         and date.fromisoformat(week) <= date.today()
         and store.params_hash(job.id) != _hash(inputs)
@@ -426,10 +442,11 @@ def _plan_approval_request(
 ) -> Callable[[WeekPlan, PlanOutcome], None]:
     """Asks for a plan's approval before it is saved when the AI reviewer
     doubted it or rejected it on every attempt, and always after a human
-    rejected the previous one (`forced`). Asking first means a plan on disk
-    always has its request: if asking fails, nothing is saved. Each request
-    is added to `requests` (`approvals.undone_unless_saved`, which takes it
-    back if the save fails).
+    rejected the previous one (`forced`); any other plan is sent open to a
+    veto until its week's deadline (`approvals.veto_window`). Asking first
+    means a plan on disk always has its request: if asking fails, nothing is
+    saved. Each request is added to `requests` (`approvals.undone_unless_saved`,
+    which takes it back if the save fails).
 
     `PlanningManager.plan` runs in a worker thread (`asyncio.to_thread`)
     and `JobStore`'s SQLite connection belongs to the event loop's thread,
@@ -440,11 +457,20 @@ def _plan_approval_request(
             store, profile.name, platform, plan, reason
         )
 
+    async def veto(plan: WeekPlan, deadline: datetime) -> int:
+        return approvals.request_plan_veto(
+            store, profile.name, platform, plan, deadline
+        )
+
     def ask(plan: WeekPlan, outcome: PlanOutcome) -> None:
         reason = outcome.review or (_REPLANNED_REASON if forced else None)
         if reason is not None:
             requests.append(
                 asyncio.run_coroutine_threadsafe(request(plan, reason), loop).result()
+            )
+        elif (deadline := approvals.veto_window(plan.week)) is not None:
+            requests.append(
+                asyncio.run_coroutine_threadsafe(veto(plan, deadline), loop).result()
             )
 
     return ask
@@ -457,8 +483,9 @@ def _days_approval_request(
     forced_week: str | None = None,
 ) -> Callable[[Chapter, ChapterOutcome], None]:
     """Same as `_plan_approval_request`, for the weeks of chapter days the
-    AI reviewer flagged; `forced_week` was written again after a human
-    rejected its previous days."""
+    AI reviewer flagged, and the vetoes of the other weeks the call wrote;
+    `forced_week` was written again after a human rejected its previous
+    days."""
 
     def ask(chapter: Chapter, outcome: ChapterOutcome) -> None:
         reviews = dict(outcome.reviews)
@@ -470,6 +497,14 @@ def _days_approval_request(
                     store, profile.name, week, chapter.week_slice(week), reason
                 )
             )
+        for week in outcome.written_weeks:
+            deadline = approvals.veto_window(week)
+            if week not in reviews and deadline is not None:
+                requests.append(
+                    approvals.request_chapter_week_veto(
+                        store, profile.name, week, chapter.week_slice(week), deadline
+                    )
+                )
 
     return ask
 
@@ -1403,6 +1438,9 @@ async def run_generate_image(
     forced = approvals.is_rejected(store, approvals.IMAGE, profile.name, subject)
     if forced and payload.output_path.exists():
         payload.output_path.unlink()
+    # An image nobody has to approve is open to a veto until its week's
+    # deadline; after a rejection, the new image is always asked about.
+    veto_until = None if forced else approvals.veto_window(payload.week)
 
     if payload.output_path.exists():
         # Same skip-if-exists as ImageGeneratorService today: cheaper than
@@ -1419,13 +1457,13 @@ async def run_generate_image(
             JobEventKind.IMAGE_REUSED,
         )
     else:
-        # A reviewed image is generated out of its day folder and moved in
-        # only once judged, its approval request already recorded when it
-        # must wait: neither a schedule running meanwhile nor a crash before
-        # the verdict leaves an unreviewed image where `PostingScheduler`
-        # looks.
+        # A reviewed image, or one open to a veto, is generated out of its
+        # day folder and moved in only once judged and its request recorded:
+        # neither a schedule running meanwhile nor a crash before the
+        # verdict leaves an image nobody was asked about where
+        # `PostingScheduler` looks (a rerun would take it as done).
         target = payload.output_path
-        if _reviews_images(platform):
+        if _reviews_images(platform) or veto_until is not None:
             target = target.parent / ".reviewing" / target.name
             target.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -1441,7 +1479,18 @@ async def run_generate_image(
                         with contextlib.suppress(OSError):
                             target.parent.rmdir()
 
-                if reason is None:
+                if reason is None and veto_until is not None:
+                    approvals.request_image_veto(
+                        store,
+                        profile.name,
+                        platform,
+                        payload.week,
+                        payload.output_path,
+                        payload.spec.description,
+                        veto_until,
+                        before_notice=move_into_place,
+                    )
+                elif reason is None:
                     move_into_place()
                 else:
                     approvals.request_image_approval(
@@ -1775,6 +1824,13 @@ async def run_schedule(
     `PostingScheduler`) and, when only future days are left, returns with
     the job back to `pending` and no event recorded, so a periodic caller
     runs it again later without counting a failure.
+
+    Nothing of the week is published while its plan or chapter days wait
+    for an approval or were rejected (`_wait_for_week_approvals`). Fanvue
+    gets the whole week at once, after which a veto of its images, plan or
+    days could no longer change it: `jobs serve` (`wait_for_upload_time=False`)
+    leaves the job `pending` while one is open, and `jobs run`, which a
+    human starts, closes them and goes ahead.
     """
     payload: ProfileJob = job.payload
     started_at = datetime.now(timezone.utc)
@@ -1787,15 +1843,33 @@ async def run_schedule(
 
     try:
         with _running(store, job.id):
-            await PostingScheduler(
-                template_profiles=[payload.profile],
-                platform_name=payload.platform,
-                publisher=publisher,
-                weeks={payload.week},
-                job_store=store,
-                wait_for_upload_time=wait_for_upload_time,
-                holds=lambda day_folder: day_folder.name in held(),
-            ).upload()
+            _wait_for_week_approvals(store, payload)
+            closed = (
+                _settle_week_vetoes(
+                    store, payload, wait_for_vetoes=not wait_for_upload_time
+                )
+                if payload.platform is Platform.FANVUE
+                else []
+            )
+            try:
+                await PostingScheduler(
+                    template_profiles=[payload.profile],
+                    platform_name=payload.platform,
+                    publisher=publisher,
+                    weeks={payload.week},
+                    job_store=store,
+                    wait_for_upload_time=wait_for_upload_time,
+                    holds=lambda day_folder: day_folder.name in held(),
+                ).upload()
+            except BaseException:
+                approvals.reopen_vetoes(
+                    store,
+                    closed,
+                    store.published_days(
+                        payload.profile.name, payload.platform, payload.week
+                    ),
+                )
+                raise
             approvals.release_published_photos(
                 store,
                 payload.profile.name,
@@ -1832,6 +1906,38 @@ async def run_schedule(
         payload.week,
         JobEventKind.SCHEDULE_DONE,
     )
+
+
+def _wait_for_week_approvals(store: JobStore, payload: ProfileJob) -> None:
+    """Publishes nothing of a week whose plan or chapter days wait for an
+    approval or were rejected (`ScheduleWaiting`): after a veto, its day
+    folders still hold what was planned from what the human turned down,
+    until the replacement is approved."""
+    name, platform, week = payload.profile.name, payload.platform, payload.week
+    subject = approvals.plan_subject(platform, week)
+    if not approvals.is_approved(store, approvals.PLAN, name, subject):
+        raise ScheduleWaiting(f"{name} {platform.value} {week}: its plan waits")
+    if not approvals.is_approved(store, approvals.CHAPTER_WEEK, name, week):
+        raise ScheduleWaiting(f"{name} {platform.value} {week}: its days wait")
+
+
+def _settle_week_vetoes(
+    store: JobStore, payload: ProfileJob, wait_for_vetoes: bool
+) -> list[dict[str, Any]]:
+    """Before Fanvue gets a week: waits for its open vetoes
+    (`ScheduleWaiting`) unless `wait_for_vetoes` is False, which closes
+    them instead and returns them, so a failed upload can reopen them."""
+    name, platform, week = payload.profile.name, payload.platform, payload.week
+    if not wait_for_vetoes:
+        return approvals.close_week_vetoes(store, name, platform, week)
+    vetoes = approvals.open_week_vetoes(store, name, platform, week)
+    if vetoes:
+        until = max(datetime.fromisoformat(row["veto_until"]) for row in vetoes)
+        raise ScheduleWaiting(
+            f"{name} {platform.value} {week}: {len(vetoes)} veto(es) open "
+            f"until {until.astimezone():%a %d %b %H:%M}"
+        )
+    return []
 
 
 def seed_publications(

@@ -70,7 +70,7 @@ flowchart TD
     H --> D{"plan done and<br/>not rejected?"}
     D -- yes --> HC{"fingerprint changed?"}
     HC -- no --> R["reuse"]
-    HC -- yes --> FZ{"W already started?"}
+    HC -- yes --> FZ{"W already started, and not<br/>(days replaced, nothing published)?"}
     FZ -- yes --> FR["frozen: left as is"]
     FZ -- no --> G
     D -- no --> G["ask the model for the plan"]
@@ -79,7 +79,7 @@ flowchart TD
     V -- "no, attempt 5" --> PF["plan_failed"]
     V -- yes --> RV{"AI reviewer"}
     RV -- "fail, attempt < 5" --> FB["ask again with its feedback"] --> G
-    RV -- "pass" --> SV["save plan<br/>previous week → history<br/>remove stale images"]
+    RV -- "pass" --> VT["send it open to a veto<br/>until W's deadline"] --> SV["save plan<br/>previous week → history<br/>remove stale images"]
     RV -- "doubt, or fail on attempt 5" --> ASK["ask a human for approval"] --> SV
   end
 
@@ -87,7 +87,7 @@ flowchart TD
   FR --> PA
   SV --> PA{"flagged by the AI reviewer<br/>and not approved yet?"}
   PA -- no --> IMG(["images → schedule"])
-  PA -- yes --> PH["held: no images, nothing published<br/>(rejected: planned again, asked again)"]
+  PA -- yes --> PH["held: no images, nothing published<br/>(rejected or vetoed: planned again, asked again)"]
 ```
 
 ## Rules the diagram does not show
@@ -112,6 +112,11 @@ flowchart TD
   again. With `IMAGE_REVIEW_ENABLED` on, each generated Meta image is checked
   by a vision model the same way: a failed one is generated again, and one it
   doubts or fails every time holds its day's post until a human approves it.
+  With `VETO_ENABLED` on, every other image (passed, or Fanvue), week of
+  days and plan is sent to Telegram and goes ahead unless a human vetoes it
+  before its week's deadline; a vetoed one is generated again, the new one
+  waits for an approval, and nothing of a week whose days or plan were vetoed
+  is published until then.
 - **Isolation.** Platform P's plan only sees the chapter's situation and P's
   own angle, never the arc or the other platform's angle or notes.
 - **What triggers a re-plan.** Only a change in that plan's fingerprint:

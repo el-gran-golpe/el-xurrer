@@ -1214,3 +1214,26 @@ def test_a_failing_before_save_leaves_the_chapter_unwritten(profile: Profile):
         _manager(profile).write_chapter_week(arc, "2026-10-05", before_save=refuse)
 
     assert repository_for(profile).get_chapter_covering(profile, "2026-10-05") is None
+
+
+def test_a_chapter_outcome_names_the_weeks_its_call_wrote(profile: Profile):
+    """Only those get a veto: weeks written before are not asked again."""
+    arc = _chapter_with_brief(profile)
+    partial = make_chapter("2026-10-05", weeks=4, arc_start_week=arc.start_week)
+    partial = partial.model_copy(
+        update={"days": [d.stamped() for d in partial.days[:7]]}
+    )
+    repository_for(profile).save_chapter(profile, partial)
+    FakeBaseLLM.replies["chapter_week_1"] = [_chapter_week_reply("2026-10-05", 1)]
+    for week_index in range(2, 4):
+        FakeBaseLLM.replies[f"chapter_week_{week_index}"] = [
+            _chapter_week_reply("2026-10-05", week_index)
+        ]
+    manager = _manager(profile)
+
+    _, one_week = manager.write_chapter_week(arc, "2026-10-12")
+    _, _, the_rest = manager.ensure_chapter(arc, "2026-10-26")
+
+    assert one_week is not None and one_week.written_weeks == ["2026-10-12"]
+    assert the_rest is not None
+    assert the_rest.written_weeks == ["2026-10-19", "2026-10-26"]

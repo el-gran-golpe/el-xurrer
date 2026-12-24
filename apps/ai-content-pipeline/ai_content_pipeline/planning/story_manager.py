@@ -105,6 +105,8 @@ class ChapterOutcome:
     # Weeks (ISO Monday) whose days the AI reviewer doubted or rejected on
     # every attempt, and why: a human should look at them.
     reviews: dict[str, str] = field(default_factory=dict)
+    # Weeks (ISO Monday) whose days this call wrote, flagged or not.
+    written_weeks: list[str] = field(default_factory=list)
 
 
 # What the AI reviewer checks in a week of chapter days (`llm/review.py`).
@@ -610,6 +612,7 @@ class StoryManager:
         all_days: list[ChapterDay] = list(written)
         invalid_attempts: list[str] = []
         reviews: dict[str, str] = {}
+        written_weeks: list[str] = []
         max_attempt = 1
         used_fallback = False
         model: str | None = None
@@ -633,6 +636,7 @@ class StoryManager:
                     week_brief,
                 )
                 all_days.extend(day.stamped() for day in week_retried.value)
+                written_weeks.append(week_start)
                 invalid_attempts.extend(week_retried.invalid_attempts)
                 if week_retried.review is not None:
                     reviews[week_start] = week_retried.review
@@ -671,6 +675,7 @@ class StoryManager:
             used_fallback=used_fallback,
             invalid_attempts=invalid_attempts,
             reviews=reviews,
+            written_weeks=written_weeks,
         )
         return chapter, outcome
 
@@ -1054,6 +1059,7 @@ class StoryManager:
             used_fallback=retried.used_fallback,
             invalid_attempts=retried.invalid_attempts,
             reviews={week: retried.review} if retried.review is not None else {},
+            written_weeks=[week],
         )
         if before_save is not None:
             before_save(chapter, outcome)
@@ -1111,6 +1117,7 @@ class StoryManager:
                 invalid_attempts=brief_outcome.invalid_attempts
                 + outcome.invalid_attempts,
                 reviews=outcome.reviews,
+                written_weeks=outcome.written_weeks,
             )
         if before_save is not None:
             before_save(chapter, outcome)

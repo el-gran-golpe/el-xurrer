@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 
 from ai_content_pipeline.domain.types import Platform
 from ai_content_pipeline.config import settings
-from ai_content_pipeline.jobs import notices
+from ai_content_pipeline.jobs import approvals, notices
 from ai_content_pipeline.jobs.store import JobEventKind, JobStore, JobType
 
 PLAN = "plan:haru:meta:2026-12-28"
@@ -279,3 +279,24 @@ def test_a_notice_telegram_refused_frees_its_key_so_the_problem_is_notified_agai
     store.add_notice("Failed: plan haru meta", dedup_key="failed:x:1")
 
     assert len(store.unsent_notices()) == 1
+
+
+def test_status_text_lists_the_images_open_to_a_veto(tmp_path):
+    store = JobStore(":memory:")
+    veto = approvals.request_image_veto(
+        store,
+        "haru",
+        Platform.META,
+        "2027-01-04",
+        tmp_path / "day_1" / "pic.jpeg",
+        "A run",
+        approvals.veto_deadline("2027-01-04"),
+    )
+
+    text = notices.status_text(store, today=date(2026, 12, 23))
+
+    assert "Waiting for your approval" not in text
+    assert (
+        f"Going ahead unless you veto them:\n- #{veto} image haru "
+        "meta 2027-01-04/day_1/pic.jpeg (until "
+    ) in text
