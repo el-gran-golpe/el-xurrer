@@ -1,0 +1,49 @@
+name: Sync repository rulesets
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: main-rulesets
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'el-gran-golpe/el-xurrer' && github.ref == 'refs/heads/main'
+    environment: rulesets
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      APPLY: ${{ secrets.RULESETS_ADMIN_TOKEN != '' }}
+    steps:
+      - name: Require a main-only environment before applying changes
+        if: env.APPLY == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/environments/rulesets/deployment-branch-policies" |
+            jq -e '.total_count == 1 and .branch_policies[0].type == "branch" and .branch_policies[0].name == "main"'
+      # Use current main even when a maintainer re-runs an old workflow.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          sparse-checkout: |
+            .github/rulesets
+            .github/scripts
+      - name: Sync rulesets or check for differences without admin access
+        env:
+          GH_TOKEN: ${{ secrets.RULESETS_ADMIN_TOKEN || github.token }}
+        run: |
+          if [[ "$APPLY" == "true" ]]; then
+            python3 -I .github/scripts/sync_rulesets.py --apply
+          else
+            echo "::warning::RULESETS_ADMIN_TOKEN is unavailable. Checking visible settings only."
+            python3 -I .github/scripts/sync_rulesets.py
+          fi

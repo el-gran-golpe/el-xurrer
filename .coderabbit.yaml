@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# YAML editors use the schema above to validate settings.
+
+# Review comments are written in US English.
+language: en-US
+
+reviews:
+  auto_review:
+    # CodeRabbit automatically reviews eligible PRs.
+    enabled: true
+    # CodeRabbit reviews new changes when commits are pushed to eligible PRs.
+    auto_incremental_review: true
+
+  # The CodeRabbit check on GitHub shows review progress and results.
+  review_progress: true
+  # Surface review errors in the optional check.
+  fail_commit_status: true
+
+  auto_approvals:
+    # Maintainers decide whether to approve or request changes.
+    enabled: false
+    # CodeRabbit rejects standalone approve or resolve commands from the PR author.
+    allow_author_approval: false
