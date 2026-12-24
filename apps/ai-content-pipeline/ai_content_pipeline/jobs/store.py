@@ -11,6 +11,15 @@ from loguru import logger
 from ai_content_pipeline.domain.types import Platform
 
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+# Columns `notices` gained after it first shipped (see `schema.sql`).
+_NOTICE_COLUMNS_ADDED = {
+    "photo_path": "TEXT",
+    "delete_at": "TEXT",
+    "deleted_at": "TEXT",
+}
+# Telegram only lets a bot delete messages younger than 48 hours, so a sent
+# photo is deleted at the latest this long after it was sent.
+PHOTO_MAX_AGE = timedelta(hours=47)
 
 
 class JobType(str, Enum):
@@ -122,6 +131,7 @@ class JobStore:
             self._conn.execute("ALTER TABLE job_events RENAME TO job_events_old")
 
         self._conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
+        self._add_missing_columns("notices", _NOTICE_COLUMNS_ADDED)
 
         if migrate_jobs:
             self._conn.execute(
@@ -139,6 +149,16 @@ class JobStore:
                 "kind, detail, created_at FROM job_events_old"
             )
             self._conn.execute("DROP TABLE job_events_old")
+
+    def _add_missing_columns(self, table: str, columns: dict[str, str]) -> None:
+        """Adds to an existing `table` the nullable `columns` (name -> SQL
+        type) that `schema.sql` gained after it was created: `CREATE TABLE
+        IF NOT EXISTS` leaves an existing table as it is."""
+        present = {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})")}
+        for name, sql_type in columns.items():
+            if name not in present:
+                logger.warning("Upgrading jobs DB schema: adding {}.{}", table, name)
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
 
     def _needs_migration(self, table: str) -> bool:
         """True when `table` exists but predates the 'story' job type (its
@@ -426,17 +446,22 @@ class JobStore:
         dedup_key: str | None = None,
         reply_markup: dict[str, Any] | None = None,
         created_at: str | None = None,
+        photo: Path | None = None,
     ) -> int | None:
         """Queues a notice and returns its id, or None when `dedup_key` is
-        already taken (the same notice is already queued or sent)."""
+        already taken (the same notice is already queued or sent). With a
+        `photo`, it is sent as that local image with `text` as its caption,
+        and deleted from the chat within `PHOTO_MAX_AGE` of being sent."""
         cursor = self._conn.execute(
-            "INSERT OR IGNORE INTO notices (dedup_key, text, reply_markup, created_at) "
-            "VALUES (?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO notices "
+            "(dedup_key, text, reply_markup, created_at, photo_path) "
+            "VALUES (?, ?, ?, ?, ?)",
             (
                 dedup_key,
                 text,
                 json.dumps(reply_markup) if reply_markup is not None else None,
                 created_at or _now(),
+                str(photo) if photo is not None else None,
             ),
         )
         self._conn.commit()
@@ -461,8 +486,8 @@ class JobStore:
 
     def unsent_notices(self, limit: int = 20) -> list[dict[str, Any]]:
         rows = self._conn.execute(
-            "SELECT id, text, reply_markup, created_at, attempts FROM notices "
-            "WHERE outcome IS NULL ORDER BY id LIMIT ?",
+            "SELECT id, text, reply_markup, created_at, attempts, photo_path "
+            "FROM notices WHERE outcome IS NULL ORDER BY id LIMIT ?",
             (limit,),
         ).fetchall()
         return [
@@ -472,15 +497,60 @@ class JobStore:
                 "reply_markup": json.loads(row[2]) if row[2] else None,
                 "created_at": row[3],
                 "attempts": row[4],
+                "photo": Path(row[5]) if row[5] else None,
             }
             for row in rows
         ]
 
     def mark_notice_sent(self, notice_id: int, message_id: int | None) -> None:
+        now = datetime.now(timezone.utc)
         self._conn.execute(
             "UPDATE notices SET outcome = 'sent', sent_at = ?, message_id = ?, "
-            "attempts = attempts + 1, error = NULL WHERE id = ?",
-            (_now(), message_id, notice_id),
+            "attempts = attempts + 1, error = NULL, "
+            "delete_at = CASE WHEN photo_path IS NOT NULL THEN ? END WHERE id = ?",
+            (now.isoformat(), message_id, (now + PHOTO_MAX_AGE).isoformat(), notice_id),
+        )
+        self._conn.commit()
+
+    def delete_sent_photo(self, dedup_key: str) -> None:
+        """Moves the deletion of the sent photo holding `dedup_key` to now:
+        what it shows was rejected or published. Text notices are kept."""
+        self._conn.execute(
+            "UPDATE notices SET delete_at = ? WHERE dedup_key = ? "
+            "AND outcome = 'sent' AND photo_path IS NOT NULL AND deleted_at IS NULL",
+            (_now(), dedup_key),
+        )
+        self._conn.commit()
+
+    def notices_to_delete(self, now: datetime | None = None) -> list[dict[str, Any]]:
+        """Sent photos whose `delete_at` has come and that are not deleted
+        yet, oldest first."""
+        rows = self._conn.execute(
+            "SELECT id, message_id, dedup_key, text, reply_markup, photo_path "
+            "FROM notices WHERE outcome = 'sent' "
+            "AND deleted_at IS NULL AND delete_at IS NOT NULL AND delete_at <= ? "
+            "AND message_id IS NOT NULL ORDER BY id",
+            ((now or datetime.now(timezone.utc)).isoformat(),),
+        ).fetchall()
+        return [
+            {
+                "id": row[0],
+                "message_id": row[1],
+                "dedup_key": row[2],
+                "text": row[3],
+                "reply_markup": json.loads(row[4]) if row[4] else None,
+                "photo": Path(row[5]),
+            }
+            for row in rows
+        ]
+
+    def mark_notice_deleted(self, notice_id: int, error: str | None = None) -> None:
+        """The photo is gone from the chat, or Telegram refused to delete it
+        for good (already deleted, too old): either way nothing is left to
+        do. `error` keeps the refusal."""
+        self._conn.execute(
+            "UPDATE notices SET deleted_at = ?, error = COALESCE(?, error) WHERE id = ?",
+            (_now(), error, notice_id),
         )
         self._conn.commit()
 
@@ -581,6 +651,31 @@ class JobStore:
             (kind, profile, subject),
         ).fetchone()
         return _approval_row(row)
+
+    def latest_approvals(
+        self, kind: str, profile: str, subject_prefix: str
+    ) -> list[dict[str, Any]]:
+        """The latest request of every slot of `kind` and `profile` whose
+        subject starts with `subject_prefix`, oldest first."""
+        rows = self._conn.execute(
+            f"SELECT {_APPROVAL_COLUMNS} FROM approvals WHERE id IN ("
+            "SELECT MAX(id) FROM approvals WHERE kind = ? AND profile = ? "
+            "AND substr(subject, 1, ?) = ? GROUP BY subject) ORDER BY id",
+            (kind, profile, len(subject_prefix), subject_prefix),
+        ).fetchall()
+        return [row for row in map(_approval_row, rows) if row is not None]
+
+    def last_rejected_approval_id(
+        self, kind: str, profile: str, subject: str
+    ) -> int | None:
+        """The id of the slot's latest rejected request, even when newer
+        requests followed it: it marks which rejection was already acted on."""
+        row = self._conn.execute(
+            "SELECT MAX(id) FROM approvals WHERE kind = ? AND profile = ? "
+            "AND subject = ? AND status = 'rejected'",
+            (kind, profile, subject),
+        ).fetchone()
+        return None if row is None or row[0] is None else int(row[0])
 
     def decide_approval(self, approval_id: int, status: str, by: str) -> bool:
         """Records the answer of a pending approval; False when it was

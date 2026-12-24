@@ -11,11 +11,17 @@ from pydantic import BaseModel, Field, ValidationError
 
 DEFAULT_MODEL_CACHE_DIR = Path(".cache/model_router")
 DEFAULT_CATALOG_TTL = timedelta(hours=24)
+# Raised whenever a catalog entry gains a field the routing reads (2: each
+# model's `input_modalities`), so a catalog cached before is fetched again
+# instead of being used, without it, until it expires.
+CATALOG_FORMAT = 2
 
 
 class CachedCatalog(BaseModel):
     fetched_at: datetime
     models: list[dict[str, Any]]
+    # Catalogs cached before the field existed are format 1.
+    format: int = 1
 
 
 class CachedModelState(BaseModel):
@@ -75,6 +81,7 @@ class ModelCache:
         catalog = CachedCatalog(
             fetched_at=self._normalize_datetime(fetched_at or self.now()),
             models=models,
+            format=CATALOG_FORMAT,
         )
         self._write_json(
             self.catalog_path(provider_id), catalog.model_dump(mode="json")
@@ -99,7 +106,12 @@ class ModelCache:
         force_refresh: bool = False,
     ) -> list[dict[str, Any]]:
         cached = self.load_catalog(provider_id)
-        if cached is not None and not force_refresh and self._catalog_is_fresh(cached):
+        if (
+            cached is not None
+            and not force_refresh
+            and cached.format == CATALOG_FORMAT
+            and self._catalog_is_fresh(cached)
+        ):
             logger.debug(
                 "Using cached {} models catalog from {}", provider_id, cached.fetched_at
             )

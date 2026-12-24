@@ -109,7 +109,9 @@ flowchart TD
   again with the reviewer's feedback (that model is not excluded). What it
   doubts, or rejects on every attempt, waits for a human approval, even with
   `STORY_APPROVAL_REQUIRED` off; a rejection there writes it again and asks
-  again.
+  again. With `IMAGE_REVIEW_ENABLED` on, each generated Meta image is checked
+  by a vision model the same way: a failed one is generated again, and one it
+  doubts or fails every time holds its day's post until a human approves it.
 - **Isolation.** Platform P's plan only sees the chapter's situation and P's
   own angle, never the arc or the other platform's angle or notes.
 - **What triggers a re-plan.** Only a change in that plan's fingerprint:

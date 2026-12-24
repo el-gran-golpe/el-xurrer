@@ -2,7 +2,17 @@ import asyncio
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Collection, Iterator, List, Protocol, Type, Union, cast
+from typing import (
+    Any,
+    Callable,
+    Collection,
+    Iterator,
+    List,
+    Protocol,
+    Type,
+    Union,
+    cast,
+)
 
 from ai_content_pipeline.integrations.fanvue.publisher import FanvueAPIPublisher
 from ai_content_pipeline.integrations.meta.graph_api import MetaPublisher
@@ -180,6 +190,7 @@ class PostingScheduler:
         weeks: Collection[str] | None = None,
         job_store: PublicationStore | None = None,
         wait_for_upload_time: bool = True,
+        holds: Callable[[Path], bool] | None = None,
     ):
         self.platform_name = platform_name
         self.template_profiles = template_profiles
@@ -203,6 +214,11 @@ class PostingScheduler:
         # never blocks for days. Fanvue ignores it: it sends the whole week
         # at once with `publishAt`.
         self.wait_for_upload_time = wait_for_upload_time
+        # Whether a day folder must not be published yet (one of its images
+        # waits for a human approval; only `jobs run` passes it). Asked again
+        # right before each Meta publication: the wait for its time can last
+        # hours, and an image may be asked about meanwhile.
+        self.holds = holds
 
     async def upload(self) -> None:
         results = await asyncio.gather(
@@ -260,6 +276,7 @@ class PostingScheduler:
 
         if self.job_store is not None:
             publications = self._drop_published(profile, publications)
+        publications = self._drop_held(profile, publications)
 
         if self.platform_name == Platform.FANVUE:
             try:
@@ -278,6 +295,23 @@ class PostingScheduler:
             )
         else:
             raise NotImplementedError(f"Unsupported platform: {self.platform_name}")
+
+    def _drop_held(
+        self, profile: Profile, publications: list[Publication]
+    ) -> list[Publication]:
+        return [pub for pub in publications if not self._held(profile, pub)]
+
+    def _held(self, profile: Profile, pub: Publication) -> bool:
+        if self.holds is None or not self.holds(pub.day_folder):
+            return False
+        logger.info(
+            "[{}] {} {}/{} waits for an image approval; not publishing it yet",
+            self.platform_name,
+            profile.name,
+            pub.day_folder.parent.name,
+            pub.day_folder.name,
+        )
+        return True
 
     def _drop_published(
         self, profile: Profile, publications: list[Publication]
@@ -359,6 +393,8 @@ class PostingScheduler:
             )
             # We have to wait anyway since Instagram does not have a built-in api for scheduling
             await self._wait_for_time(pub.upload_time)
+            if self._held(profile, pub):
+                continue
 
             self._record_publishing(profile, pub)
             try:

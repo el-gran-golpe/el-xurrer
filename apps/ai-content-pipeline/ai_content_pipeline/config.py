@@ -116,6 +116,17 @@ class Settings(BaseSettings):
     text_review_enabled: bool = Field(
         default=True, validation_alias="TEXT_REVIEW_ENABLED"
     )
+    # A vision model reviews every generated Meta image (safe for work,
+    # matches its description, no visible defects) in `jobs run`/`jobs
+    # serve`. A failed image is generated again, up to the attempts below;
+    # one it doubts, or fails on every attempt, holds its day's post until a
+    # human approves it. Fanvue images are not reviewed.
+    image_review_enabled: bool = Field(
+        default=True, validation_alias="IMAGE_REVIEW_ENABLED"
+    )
+    image_review_attempts: int = Field(
+        default=3, ge=1, validation_alias="IMAGE_REVIEW_ATTEMPTS"
+    )
     # An arc the story step generates waits for a human approval (Telegram
     # or `jobs approve`) before its chapters and plans are written.
     story_approval_required: bool = Field(

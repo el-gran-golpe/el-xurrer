@@ -60,6 +60,7 @@ class OpenAICompatibleProvider(LLMProvider):
             if model_id is None:
                 continue
             top_provider = model.get("top_provider") or {}
+            architecture = model.get("architecture") or {}
             catalog.append(
                 {
                     "id": model_id,
@@ -69,6 +70,9 @@ class OpenAICompatibleProvider(LLMProvider):
                             "max_completion_tokens", 0
                         ),
                     },
+                    "input_modalities": list(
+                        architecture.get("input_modalities") or []
+                    ),
                 }
             )
 
@@ -79,7 +83,7 @@ class OpenAICompatibleProvider(LLMProvider):
         self,
         api_key: str,
         model_id: str,
-        conversation: list[dict[str, str]],
+        conversation: list[dict[str, Any]],
         output_as_json: bool,
     ) -> str:
         logger.info("Using model: {} ({})", model_id, self.provider_id)

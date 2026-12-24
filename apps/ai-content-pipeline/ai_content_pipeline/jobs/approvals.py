@@ -19,12 +19,20 @@ week's days, a plan (`PLAN`) holds its images and so its posts. Those holds
 do not depend on `STORY_APPROVAL_REQUIRED` (`TEXT_REVIEW_ENABLED=false`
 turns the review, and so them, off): a Meta plan the reviewer found unsafe
 for work must never be published without a human seeing it.
+
+Generated Meta images (`IMAGE`, subject `"{platform} {week}/day_N/{file}"`)
+are held the same way when the vision reviewer doubted them or failed them
+on every attempt (`IMAGE_REVIEW_ENABLED`): the request is sent with the
+image itself, and the image's day is not published until it is approved. A
+rejected image is generated again and asked about again; its photo leaves
+the chat as soon as it is rejected, or once its day is published.
 """
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 from loguru import logger
@@ -40,12 +48,14 @@ CHAPTER_BRIEF = "chapter_brief"
 WEEK_BRIEF = "week_brief"
 CHAPTER_WEEK = "chapter_week"
 PLAN = "plan"
+IMAGE = "image"
 _LABELS = {
     ARC: "arc",
     CHAPTER_BRIEF: "chapter brief",
     WEEK_BRIEF: "week brief",
     CHAPTER_WEEK: "chapter days",
     PLAN: "plan",
+    IMAGE: "image",
 }
 # What an approval lets the next run write.
 _UNLOCKS = {
@@ -54,10 +64,11 @@ _UNLOCKS = {
     WEEK_BRIEF: "its days and plans",
     CHAPTER_WEEK: "its plans and the next week's days",
     PLAN: "its images (its posts then go out on schedule)",
+    IMAGE: "nothing more: its day's post goes out on schedule",
 }
 # Kinds held only when the AI reviewer flagged them, whatever
 # `STORY_APPROVAL_REQUIRED` says.
-_REVIEWED_KINDS = frozenset({CHAPTER_WEEK, PLAN})
+_REVIEWED_KINDS = frozenset({CHAPTER_WEEK, PLAN, IMAGE})
 CALLBACK_PREFIX = "approval"
 # Telegram rejects messages over 4096 characters. Each field is clipped, and
 # `_fit` cuts the body when many fields still add up to more, never the
@@ -85,7 +96,12 @@ _HINTS = {
         "Approve it to generate its images (its posts then go out on "
         "schedule), or reject it to get a new plan."
     ),
+    IMAGE: (
+        "Approve it to publish its day as planned, or reject it to get a new image."
+    ),
 }
+# An image request is a photo caption, which Telegram cuts at 1024.
+_CAPTION_CHARS = 1024
 
 
 class ApprovalStatus(str, Enum):
@@ -121,6 +137,7 @@ def withdraw(store: JobStore, kind: str, profile: str, subject: str) -> None:
     approval_id = store.withdraw_approval(kind, profile, subject)
     if approval_id is not None:
         store.drop_unsent_notice(_notice_key(approval_id))
+        store.delete_sent_photo(_notice_key(approval_id))
         logger.info(
             "Approval #{} withdrawn: what it asked about was discarded", approval_id
         )
@@ -275,6 +292,39 @@ def plan_approval_text(
     return _fit(lines, PLAN)
 
 
+def _week_subjects(platform: Platform, week: str) -> str:
+    """What the slots of a week's images start with."""
+    return f"{platform.value} {week}/"
+
+
+def image_subject(platform: Platform, week: str, image: Path) -> str:
+    """The slot of one generated image: its path under the week folder."""
+    return f"{_week_subjects(platform, week)}{image.parent.name}/{image.name}"
+
+
+def image_approval_text(
+    profile: str,
+    platform: Platform,
+    week: str,
+    image: Path,
+    description: str,
+    reason: str,
+    approval_id: int,
+) -> str:
+    head = "\n".join(
+        _reviewed_intro(
+            f"An image of the {platform.value} plan for {profile}, week {week}, "
+            f"{image.parent.name},",
+            approval_id,
+            reason,
+        )
+    )
+    head += "\nDescription: "
+    tail = f"\n\n{_HINTS[IMAGE]}"
+    room = max(_CAPTION_CHARS - len(head) - len(tail), 1)
+    return head + _clip(description, room) + tail
+
+
 def _buttons(approval_id: int) -> dict[str, Any]:
     # `callback_data` takes at most 64 bytes: only the short DB id travels.
     return {
@@ -303,11 +353,14 @@ def _request(
     profile: str,
     subject: str,
     text_for: Callable[[int], str],
+    photo: Path | None = None,
+    before_notice: Callable[[], object] | None = None,
 ) -> int:
     """Holds one slot until it is answered and asks for the answer on
     Telegram (a notice with Approve/Reject buttons, which never expires
-    unsent). A request still waiting for the same slot is replaced, and its
-    notice is not sent if it was not yet."""
+    unsent; with `photo`, sent as that image). A request still waiting for
+    the same slot is replaced: its notice is not sent if it was not yet, and
+    its photo leaves the chat if it was."""
     replaced = [
         row["id"]
         for row in store.pending_approvals()
@@ -316,10 +369,14 @@ def _request(
     approval_id = store.add_approval(kind, profile, subject)
     for old_id in replaced:
         store.drop_unsent_notice(_notice_key(old_id))
+        store.delete_sent_photo(_notice_key(old_id))
+    if before_notice is not None:
+        before_notice()
     store.add_notice(
         text_for(approval_id),
         dedup_key=_notice_key(approval_id),
         reply_markup=_buttons(approval_id),
+        photo=photo,
     )
     logger.warning(
         "{} {} {} waits for approval #{}: answer it on Telegram or with "
@@ -402,6 +459,129 @@ def request_plan_approval(
     )
 
 
+def request_image_approval(
+    store: JobStore,
+    profile: str,
+    platform: Platform,
+    week: str,
+    image: Path,
+    description: str,
+    reason: str,
+    before_notice: Callable[[], object] | None = None,
+) -> int:
+    """`before_notice` runs once the request holds the image's day and
+    before its photo is queued: the image is moved into place there, so it
+    never sits where it would be published without its hold, and the photo
+    is never queued before its file exists."""
+    return _request(
+        store,
+        IMAGE,
+        profile,
+        image_subject(platform, week, image),
+        lambda approval_id: image_approval_text(
+            profile, platform, week, image, description, reason, approval_id
+        ),
+        photo=image,
+        before_notice=before_notice,
+    )
+
+
+def _image_requests(
+    store: JobStore, profile: str, platform: Platform, week_folder: Path
+) -> dict[Path, dict[str, Any]]:
+    """The latest request about each image of a week, by the image's path."""
+    prefix = _week_subjects(platform, week_folder.name)
+    return {
+        week_folder / row["subject"][len(prefix) :]: row
+        for row in store.latest_approvals(IMAGE, profile, prefix)
+    }
+
+
+_OUTSTANDING = (ApprovalStatus.PENDING.value, ApprovalStatus.REJECTED.value)
+
+
+def held_image_days(
+    store: JobStore, profile: str, platform: Platform, week_folder: Path
+) -> set[str]:
+    """The day folders of a week that must not be published yet: an image
+    of it waits for an answer, or was rejected and its replacement was not
+    asked about yet (the fan-out removes a rejected file before the new one
+    exists). A re-plan that drops an image withdraws its request
+    (`withdraw_dropped_images`), which releases its day."""
+    return {
+        image.parent.name
+        for image, row in _image_requests(store, profile, platform, week_folder).items()
+        if row["status"] in _OUTSTANDING
+    }
+
+
+def rejected_images(
+    store: JobStore, profile: str, platform: Platform, week_folder: Path
+) -> list[Path]:
+    """The images of a week a human rejected whose replacement was not
+    asked about yet, whether the fan-out (`tasks._fan_out_images`) already
+    removed their file or not: it generates each again."""
+    return sorted(
+        image
+        for image, row in _image_requests(store, profile, platform, week_folder).items()
+        if row["status"] == ApprovalStatus.REJECTED.value
+    )
+
+
+def withdraw_dropped_images(
+    store: JobStore,
+    profile: str,
+    platform: Platform,
+    week_folder: Path,
+    planned: Collection[Path],
+) -> list[Path]:
+    """Withdraws the requests about the images of a week its new plan no
+    longer has, so they hold nothing; returns those images."""
+    dropped = []
+    for image, row in _image_requests(store, profile, platform, week_folder).items():
+        if image not in planned and row["status"] in _OUTSTANDING:
+            withdraw(store, IMAGE, profile, row["subject"])
+            dropped.append(image)
+    return dropped
+
+
+def release_published_photos(
+    store: JobStore,
+    profile: str,
+    platform: Platform,
+    week_folder: Path,
+    days: Iterable[str],
+) -> None:
+    """Moves to now the deletion of the photos sent about the images of
+    `days` once they are published: Telegram is not where images are kept."""
+    published = set(days)
+    for image, row in _image_requests(store, profile, platform, week_folder).items():
+        if image.parent.name in published:
+            store.delete_sent_photo(_notice_key(int(row["id"])))
+
+
+def send_again_if_waiting(store: JobStore, notice: dict[str, Any]) -> None:
+    """Queues again a photo request (`JobStore.notices_to_delete`) whose
+    approval still waits: Telegram lets a bot delete a message only for 48
+    hours, so the old one goes and a new one keeps the buttons in the
+    chat."""
+    key = notice.get("dedup_key") or ""
+    prefix = f"{CALLBACK_PREFIX}:"
+    if not key.startswith(prefix) or not key[len(prefix) :].isdigit():
+        return
+    row = store.approval(int(key[len(prefix) :]))
+    if row is None or row["status"] != ApprovalStatus.PENDING.value:
+        return
+    store.release_notice_key_if_taken(key)
+    store.add_notice(
+        notice["text"],
+        dedup_key=key,
+        reply_markup=notice["reply_markup"],
+        photo=notice["photo"],
+    )
+    logger.info("Sending approval #{} again before Telegram keeps it", row["id"])
+
+
 def undo(store: JobStore, approval_id: int, reason: str) -> None:
     """Takes back a request whose content was never saved: records it as
     rejected by `pipeline`, so the slot is generated again and the new
@@ -459,6 +639,9 @@ def decide(store: JobStore, approval_id: int, approve: bool, by: str) -> Decisio
         current = store.approval(approval_id) or row
         return Decision(False, f"{label} was already {current['status']}.")
     store.drop_unsent_notice(_notice_key(approval_id))
+    if not approve:
+        # A rejected image is regenerated: its photo has nothing left to show.
+        store.delete_sent_photo(_notice_key(approval_id))
     logger.info("{} {} ({})", label, status.value, by)
     if approve:
         unlocks = _UNLOCKS.get(row["kind"], "what depends on it")

@@ -152,6 +152,22 @@ class TelegramBotAPI:
             payload["reply_markup"] = reply_markup
         return self._call("editMessageText", payload)
 
+    def edit_message_caption(
+        self,
+        chat_id: int,
+        message_id: int,
+        caption: str,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> Any:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "caption": caption,
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        return self._call("editMessageCaption", payload)
+
     def answer_callback_query(self, callback_query_id: str, text: str = "") -> Any:
         return self._call(
             "answerCallbackQuery",

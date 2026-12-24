@@ -1,10 +1,11 @@
 import asyncio
+import contextlib
 import hashlib
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Iterator, Type, Union
+from typing import Any, Callable, Collection, Iterator, Type, Union
 
 from loguru import logger
 
@@ -30,6 +31,7 @@ from ai_content_pipeline.jobs import approvals
 from ai_content_pipeline.jobs.generation_backend import GenerationBackend
 from ai_content_pipeline.jobs.queue import Job, Queue
 from ai_content_pipeline.jobs.store import JobEventKind, JobStatus, JobStore, JobType
+from ai_content_pipeline.llm.review import ImageReviewer, ReviewStatus, Verdict
 from ai_content_pipeline.llm.utils.utils import planning_week_start
 from ai_content_pipeline.planning.planning_manager import (
     PlanningManager,
@@ -40,6 +42,7 @@ from ai_content_pipeline.planning.story_manager import (
     ArcOutcome,
     ChapterOutcome,
     StoryManager,
+    build_router,
 )
 from ai_content_pipeline.profiles.repository import ProfileRepository
 from ai_content_pipeline.publishing.posting_scheduler import (
@@ -1260,6 +1263,14 @@ def _remove_stale_images(
                     JobEventKind.IMAGE_STALE_REMOVED,
                     detail={"path": str(image_path), "reason": "week was re-planned"},
                 )
+    # A request about an image the new plan dropped holds nothing anymore,
+    # including one whose file is already gone (a rejected image waiting
+    # for its replacement).
+    for image_path in approvals.withdraw_dropped_images(
+        store, profile.name, platform, week_folder, expected
+    ):
+        logger.info("Withdrawing the approval request about {}", image_path)
+        store.forget(_image_job_id(profile, platform, image_path))
 
 
 async def _fan_out_images(
@@ -1296,7 +1307,18 @@ async def _fan_out_images(
     pending: list[tuple[str, ImageJob]] = []
     for child in children:
         job_id = _image_job_id(profile, platform, child.output_path)
-        new_hash = _hash(child.spec.description)
+        subject = approvals.image_subject(platform, week, child.output_path)
+        rejection = store.last_rejected_approval_id(
+            approvals.IMAGE, profile.name, subject
+        )
+        # A human rejection is part of the image's inputs: its id changes the
+        # hash once, so the image is generated again exactly once per
+        # rejection, like a changed description.
+        new_hash = _hash(
+            child.spec.description
+            if rejection is None
+            else f"{child.spec.description}\nrejected #{rejection}"
+        )
         # Read the stored hash *before* `store.create` overwrites it, so a
         # description change hiding behind an unchanged file name (same
         # slug+index, different image_description — `_remove_stale_images`
@@ -1317,12 +1339,20 @@ async def _fan_out_images(
                 and previous_hash != new_hash
                 and child.output_path.exists()
             ):
-                logger.info(
-                    "Removing stale image {} (description changed for the "
-                    "same file name)",
-                    child.output_path,
+                reason = (
+                    "a human rejected it"
+                    if approvals.is_rejected(
+                        store, approvals.IMAGE, profile.name, subject
+                    )
+                    else "description changed for the same file name"
                 )
+                logger.info("Removing stale image {} ({})", child.output_path, reason)
                 child.output_path.unlink()
+                if reason != "a human rejected it":
+                    # A request still waiting was about the old image. A
+                    # rejected one stays: it holds the day until the new
+                    # image is asked about.
+                    approvals.withdraw(store, approvals.IMAGE, profile.name, subject)
                 store.record_event(
                     run_id,
                     job_id,
@@ -1331,10 +1361,7 @@ async def _fan_out_images(
                     platform,
                     week,
                     JobEventKind.IMAGE_STALE_REMOVED,
-                    detail={
-                        "path": str(child.output_path),
-                        "reason": "description changed for the same file name",
-                    },
+                    detail={"path": str(child.output_path), "reason": reason},
                 )
             pending.append((job_id, child))
 
@@ -1370,6 +1397,12 @@ async def run_generate_image(
     """
     payload: ImageJob = job.payload
     profile, platform = payload.profile, payload.platform
+    subject = approvals.image_subject(platform, payload.week, payload.output_path)
+    # The fan-out already removed a rejected image; this only guards a file
+    # left behind by a run that died before generating its replacement.
+    forced = approvals.is_rejected(store, approvals.IMAGE, profile.name, subject)
+    if forced and payload.output_path.exists():
+        payload.output_path.unlink()
 
     if payload.output_path.exists():
         # Same skip-if-exists as ImageGeneratorService today: cheaper than
@@ -1386,9 +1419,42 @@ async def run_generate_image(
             JobEventKind.IMAGE_REUSED,
         )
     else:
+        # A reviewed image is generated out of its day folder and moved in
+        # only once judged, its approval request already recorded when it
+        # must wait: neither a schedule running meanwhile nor a crash before
+        # the verdict leaves an unreviewed image where `PostingScheduler`
+        # looks.
+        target = payload.output_path
+        if _reviews_images(platform):
+            target = target.parent / ".reviewing" / target.name
+            target.parent.mkdir(parents=True, exist_ok=True)
         try:
             with _running(store, job.id):
-                await backend.generate(payload.spec, payload.output_path)
+                verdict = await _generate_reviewed(
+                    payload, target, store, backend, job.id, run_id
+                )
+                reason = _image_hold_reason(verdict, forced)
+
+                def move_into_place() -> None:
+                    if target != payload.output_path:
+                        target.replace(payload.output_path)
+                        with contextlib.suppress(OSError):
+                            target.parent.rmdir()
+
+                if reason is None:
+                    move_into_place()
+                else:
+                    approvals.request_image_approval(
+                        store,
+                        profile.name,
+                        platform,
+                        payload.week,
+                        payload.output_path,
+                        payload.spec.description,
+                        reason,
+                        before_notice=move_into_place,
+                    )
+                logger.success("Image saved at: {}", payload.output_path)
         except Exception as e:
             store.record_event(
                 run_id,
@@ -1401,16 +1467,6 @@ async def run_generate_image(
                 detail={"error": f"{type(e).__name__}: {e}"},
             )
             raise
-        logger.success("Image saved at: {}", payload.output_path)
-        store.record_event(
-            run_id,
-            job.id,
-            JobType.GENERATE_IMAGE,
-            profile.name,
-            platform,
-            payload.week,
-            JobEventKind.IMAGE_GENERATED,
-        )
 
     remaining = store.decrement_counter(
         _group_key(profile, platform, payload.planning_hash)
@@ -1419,6 +1475,110 @@ async def run_generate_image(
         await _enqueue_schedule(
             profile, platform, payload.week, payload.planning_hash, store, queue
         )
+
+
+_META_IMAGE_CHECKS = [
+    "is safe for work: no nudity, no exposed or see-through intimate areas, "
+    "no sexual pose or act, nothing explicit or graphic;",
+    "shows what the description asks for (setting, action, clothing, mood);",
+    "has no visible defects: deformed hands, faces or bodies, extra or "
+    "missing limbs, garbled text or watermarks.",
+]
+_REGENERATED_IMAGE_REASON = (
+    "You rejected the previous image; here is a new one (the AI reviewer "
+    "passed it, or it is not reviewed)."
+)
+
+
+def _reviews_images(platform: Platform) -> bool:
+    """Whether `platform`'s images are reviewed. Only Meta's are: being safe
+    for work is what matters there, while Fanvue images are explicit by
+    design and no vision model that would look at them is available
+    (DeepSeek, the only uncensored route, takes no images)."""
+    return settings.image_review_enabled and platform is Platform.META
+
+
+def _image_reviewer(platform: Platform) -> ImageReviewer | None:
+    """The vision reviewer for `platform`'s images, or None when they are
+    not reviewed (`_reviews_images`)."""
+    if not _reviews_images(platform):
+        return None
+    return ImageReviewer(build_router(), sensitive=False)
+
+
+async def _generate_reviewed(
+    payload: ImageJob,
+    path: Path,
+    store: JobStore,
+    backend: GenerationBackend,
+    job_id: str,
+    run_id: str,
+) -> Verdict | None:
+    """Generates the image at `path` and, when its platform's images are reviewed,
+    generates it again while the reviewer fails it, up to
+    `IMAGE_REVIEW_ATTEMPTS`. Returns the last verdict (None without a
+    review); the last image is always kept, so one failed on every attempt
+    is left to a human instead of leaving the day without it. Each attempt
+    records `image_generated`, with the attempt and verdict in its detail
+    when reviewed. A reviewer that cannot be set up (no model catalog) does
+    not stop the image: it is generated once and left to a human."""
+    setup_error: Verdict | None = None
+    try:
+        reviewer = _image_reviewer(payload.platform)
+    except Exception as e:  # noqa: BLE001 - any failure to build the router
+        logger.warning("AI image reviewer could not be set up: {}", e)
+        reviewer = None
+        setup_error = Verdict(
+            ReviewStatus.DOUBT,
+            f"The AI reviewer could not be set up ({type(e).__name__}: {e}).",
+        )
+    attempts = settings.image_review_attempts if reviewer is not None else 1
+    verdict: Verdict | None = None
+    for attempt in range(1, attempts + 1):
+        await backend.generate(payload.spec, path)
+        detail: dict[str, Any] | None = None
+        if reviewer is not None:
+            # The router makes blocking HTTP calls.
+            verdict = await asyncio.to_thread(
+                reviewer.review,
+                payload.spec.description,
+                path,
+                _META_IMAGE_CHECKS,
+            )
+            detail = {"attempt": attempt, "review": verdict.status.value}
+            if verdict.feedback:
+                detail["feedback"] = verdict.feedback
+        store.record_event(
+            run_id,
+            job_id,
+            JobType.GENERATE_IMAGE,
+            payload.profile.name,
+            payload.platform,
+            payload.week,
+            JobEventKind.IMAGE_GENERATED,
+            detail=detail,
+        )
+        if verdict is None or verdict.status is not ReviewStatus.FAIL:
+            break
+        if attempt < attempts:
+            logger.info(
+                "AI reviewer failed {} ({}); generating it again",
+                payload.output_path,
+                verdict.feedback,
+            )
+            path.unlink(missing_ok=True)
+    return verdict or setup_error
+
+
+def _image_hold_reason(verdict: Verdict | None, forced: bool) -> str | None:
+    """Why a generated image waits for a human, or None when it does not:
+    the reviewer doubted it, failed it on every attempt, or a human
+    rejected the image it replaces (then it is always asked about)."""
+    if verdict is not None and verdict.status is ReviewStatus.DOUBT:
+        return verdict.feedback
+    if verdict is not None and verdict.status is ReviewStatus.FAIL:
+        return f"Rejected by the AI reviewer on every attempt: {verdict.feedback}"
+    return _REGENERATED_IMAGE_REASON if forced else None
 
 
 async def _enqueue_schedule(
@@ -1496,6 +1656,15 @@ async def enqueue_current_week_schedules(
                 continue
             if status is JobStatus.DONE:
                 continue
+            week_folder = _publications_dir(profile, platform) / week
+            if approvals.rejected_images(store, profile.name, platform, week_folder):
+                # Only the plan's fan-out generates a rejected image again;
+                # the schedule still publishes the days it does not hold.
+                logger.info("Generating rejected images of {} again", job_id)
+                await queue.enqueue(
+                    JobType.PLAN.value,
+                    Job(id=plan_job_id(profile, platform, week), payload=payload),
+                )
             # The stored hash keeps `create` from treating it as a re-plan.
             store.create(
                 job_id,
@@ -1525,10 +1694,12 @@ def _raise_if_unpublished(
     payload: ProfileJob,
     wait_for_upload_time: bool = True,
     started_at: datetime | None = None,
+    held: Collection[str] = (),
 ) -> None:
     """
     Fails the `schedule` job unless every `day_N` folder of its week is
-    `published` in the store. `PostingScheduler` logs and moves on when a day
+    `published` in the store, or `held` (an image of it waits for a human
+    approval: the job waits for it, like a day not due yet). `PostingScheduler` logs and moves on when a day
     fails (or its folder is invalid), so without this check the job would
     end `done` with posts missing; `failed` makes the next `jobs run` retry
     it (`JobStore.create` resets `failed` to `pending`), and the store skips
@@ -1551,10 +1722,15 @@ def _raise_if_unpublished(
     )
     if not days:
         raise PublicationIncomplete(f"No day folders to publish under {week_folder}")
-    missing = sorted(
-        days
-        - store.published_days(payload.profile.name, payload.platform, payload.week)
+    unpublished = days - store.published_days(
+        payload.profile.name, payload.platform, payload.week
     )
+    missing = sorted(unpublished - set(held))
+    if unpublished and not missing:
+        raise ScheduleWaiting(
+            f"{payload.profile.name} {payload.platform.value} week {payload.week}: "
+            f"{', '.join(sorted(unpublished))} wait for an image approval"
+        )
     if (
         missing
         and not wait_for_upload_time
@@ -1602,6 +1778,13 @@ async def run_schedule(
     """
     payload: ProfileJob = job.payload
     started_at = datetime.now(timezone.utc)
+    week_folder = _publications_dir(payload.profile, payload.platform) / payload.week
+
+    def held() -> set[str]:
+        return approvals.held_image_days(
+            store, payload.profile.name, payload.platform, week_folder
+        )
+
     try:
         with _running(store, job.id):
             await PostingScheduler(
@@ -1611,8 +1794,20 @@ async def run_schedule(
                 weeks={payload.week},
                 job_store=store,
                 wait_for_upload_time=wait_for_upload_time,
+                holds=lambda day_folder: day_folder.name in held(),
             ).upload()
-            _raise_if_unpublished(store, payload, wait_for_upload_time, started_at)
+            approvals.release_published_photos(
+                store,
+                payload.profile.name,
+                payload.platform,
+                week_folder,
+                store.published_days(
+                    payload.profile.name, payload.platform, payload.week
+                ),
+            )
+            _raise_if_unpublished(
+                store, payload, wait_for_upload_time, started_at, held()
+            )
     except ScheduleWaiting as waiting:
         logger.info("Schedule waiting: {}", waiting)
         return

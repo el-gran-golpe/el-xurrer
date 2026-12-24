@@ -78,6 +78,18 @@ def _text_review_off(monkeypatch):
     monkeypatch.setattr(settings, "text_review_enabled", False)
 
 
+@pytest.fixture(autouse=True)
+def _image_review_off(monkeypatch):
+    """
+    Turns the AI review of generated Meta images off (it is on by default):
+    it would build a real model router. Tests of the review install a fake
+    reviewer instead.
+    """
+    from ai_content_pipeline.config import settings
+
+    monkeypatch.setattr(settings, "image_review_enabled", False)
+
+
 PROMPTS = {
     "lang": "en",
     "prompts": [
