@@ -14,12 +14,17 @@ from typing import (
     cast,
 )
 
-from ai_content_pipeline.integrations.fanvue.publisher import FanvueAPIPublisher
+from ai_content_pipeline.integrations.fanvue.publisher import (
+    FanvueAPIPublisher,
+    upload_media,
+)
 from ai_content_pipeline.integrations.meta.graph_api import MetaPublisher
 
+from fanvue_api_client.posts import PostNotFoundError, update_post
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, field_validator, ValidationError
 
+from ai_content_pipeline.config import settings
 from ai_content_pipeline.domain.types import Platform, Profile
 
 
@@ -33,6 +38,10 @@ class PublicationStore(Protocol):
     def published_days(
         self, profile: str, platform: Platform, week: str
     ) -> set[str]: ...
+
+    def publication(
+        self, profile: str, platform: Platform, week: str, day: str
+    ) -> dict[str, Any] | None: ...
 
     def mark_publishing(
         self, profile: str, platform: Platform, week: str, day: str
@@ -76,6 +85,35 @@ def _error_message(err: Exception) -> str:
 
 FANVUE_UPLOAD_MAX_ATTEMPTS = 3
 FANVUE_UPLOAD_RETRY_BACKOFF_SECONDS = 5.0
+
+
+async def update_fanvue_publication(
+    client: FanvueAPIPublisher,
+    post_uuid: str,
+    image_paths: list[Path],
+    caption: str,
+    publish_at: str | None,
+) -> dict[str, Any]:
+    """
+    Puts a re-planned day into the Fanvue post it already has: uploads its
+    images as new media, then `PATCH`es the post's text, media (which replace
+    the old ones) and publish time (`None` keeps the post's own, for a day
+    whose time has passed). Raises `PostNotFoundError` when the post no
+    longer exists. Returns the updated post.
+    """
+    access_token = await client.token_manager.ensure_valid_token()
+    media_uuids = []
+    for path in image_paths:
+        logger.info(f"Uploading media: {path.name}")
+        media_uuids.append(await upload_media(path, access_token))
+    return await update_post(
+        settings.fanvue_api_base_url,
+        post_uuid,
+        access_token,
+        text=caption,
+        media_uuids=media_uuids,
+        publish_at=publish_at,
+    )
 
 
 class Publication(BaseModel):
@@ -337,6 +375,21 @@ class PostingScheduler:
             pending.append(pub)
         return pending
 
+    def _existing_post(self, profile: Profile, pub: Publication) -> str | None:
+        """The post a day not published (any more) already has on the
+        platform: a re-plan replaced it after it was sent (`outdated`), or an
+        update of it failed or was cut off. That post is updated, never
+        joined by a second one."""
+        if self.job_store is None:
+            return None
+        row = self.job_store.publication(
+            profile.name,
+            self.platform_name,
+            pub.day_folder.parent.name,
+            pub.day_folder.name,
+        )
+        return row["platform_post_id"] if row else None
+
     def _record_publishing(self, profile: Profile, pub: Publication) -> None:
         if self.job_store is not None:
             self.job_store.mark_publishing(
@@ -460,12 +513,27 @@ class PostingScheduler:
                     f"Scheduling {pub.day_folder.name} via Fanvue API for {publish_at}"
                 )
 
+            post_uuid = self._existing_post(profile, pub)
             self._record_publishing(profile, pub)
             for attempt in range(1, FANVUE_UPLOAD_MAX_ATTEMPTS + 1):
                 try:
-                    fanvue_resp = await client.post_publication_batch(
-                        pub.image_paths, pub.caption_text, publish_at
-                    )
+                    if post_uuid is not None:
+                        try:
+                            fanvue_resp = await self._update_fanvue_post(
+                                client, post_uuid, pub, publish_at
+                            )
+                        except PostNotFoundError:
+                            logger.warning(
+                                "Fanvue post {} of {} no longer exists; "
+                                "creating a new one",
+                                post_uuid,
+                                pub.day_folder,
+                            )
+                            post_uuid = None
+                    if post_uuid is None:
+                        fanvue_resp = await client.post_publication_batch(
+                            pub.image_paths, pub.caption_text, publish_at
+                        )
                 except Exception as err:
                     message = _error_message(err)
                     if attempt == FANVUE_UPLOAD_MAX_ATTEMPTS:
@@ -492,3 +560,17 @@ class PostingScheduler:
                 # never be mistaken for a failed upload and post it again.
                 self._record_published(profile, pub, fanvue_resp)
                 break
+
+    async def _update_fanvue_post(
+        self,
+        client: FanvueAPIPublisher,
+        post_uuid: str,
+        pub: Publication,
+        publish_at: str | None,
+    ) -> dict[str, Any]:
+        logger.info(
+            "Updating Fanvue post {} with the re-planned {}", post_uuid, pub.day_folder
+        )
+        return await update_fanvue_publication(
+            client, post_uuid, pub.image_paths, pub.caption_text, publish_at
+        )

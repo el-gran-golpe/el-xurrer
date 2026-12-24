@@ -388,3 +388,172 @@ async def test_without_a_job_store_every_day_is_still_published(tmp_path):
     ).upload()
 
     assert FakeFanvueClient.calls == ["caption 1", "caption 2"]
+
+
+# ---------------- re-planned Fanvue days: update the post, never a second one ----------------
+
+
+@pytest.fixture
+def fanvue_updates(monkeypatch):
+    """Fakes `update_fanvue_publication`: records each update and answers
+    with the post, or raises what `errors` holds for that post."""
+    from ai_content_pipeline.publishing import posting_scheduler
+
+    calls: list[tuple[str, list[str], str, str | None]] = []
+    errors: dict[str, Exception] = {}
+
+    async def update(client, post_uuid, image_paths, caption, publish_at):
+        calls.append((post_uuid, [p.name for p in image_paths], caption, publish_at))
+        if post_uuid in errors:
+            raise errors[post_uuid]
+        return {"uuid": post_uuid}
+
+    monkeypatch.setattr(posting_scheduler, "update_fanvue_publication", update)
+    return SimpleNamespace(calls=calls, errors=errors)
+
+
+def _fanvue_week(tmp_path, store: JobStore) -> SimpleNamespace:
+    outputs = tmp_path / "outputs"
+    _write_week(outputs, WEEK, ["2099-01-01T18:00:00Z", "2099-01-02T18:00:00Z"])
+    store.mark_publishing("haru", Platform.FANVUE, WEEK, "day_1")
+    store.mark_published("haru", Platform.FANVUE, WEEK, "day_1", "fv-1")
+    store.mark_outdated("haru", Platform.FANVUE, WEEK, "day_1")
+    return SimpleNamespace(
+        name="haru",
+        platform_info={Platform.FANVUE: SimpleNamespace(outputs_path=outputs)},
+    )
+
+
+async def _schedule_fanvue(profile, store) -> None:
+    await PostingScheduler(
+        template_profiles=[profile],
+        platform_name=Platform.FANVUE,
+        publisher=FakeFanvueClient,
+        weeks={WEEK},
+        job_store=store,
+    ).upload()
+
+
+@pytest.mark.asyncio
+async def test_a_replanned_fanvue_day_updates_its_post_instead_of_creating_one(
+    tmp_path, fanvue_updates
+):
+    store = JobStore(":memory:")
+    profile = _fanvue_week(tmp_path, store)
+
+    await _schedule_fanvue(profile, store)
+
+    assert fanvue_updates.calls == [
+        ("fv-1", ["pic.jpeg"], "caption 1", "2099-01-01T18:00:00Z")
+    ]
+    assert FakeFanvueClient.calls == ["caption 2"]  # day 2 had no post yet
+    updated = store.publication("haru", Platform.FANVUE, WEEK, "day_1")
+    assert (updated["status"], updated["platform_post_id"], updated["attempts"]) == (
+        "published",
+        "fv-1",
+        2,
+    )
+    assert store.published_days("haru", Platform.FANVUE, WEEK) == {"day_1", "day_2"}
+
+
+@pytest.mark.asyncio
+async def test_a_replanned_fanvue_day_whose_post_is_gone_gets_a_new_post(
+    tmp_path, fanvue_updates
+):
+    from fanvue_api_client.posts import PostNotFoundError
+
+    store = JobStore(":memory:")
+    profile = _fanvue_week(tmp_path, store)
+    fanvue_updates.errors["fv-1"] = PostNotFoundError("gone", status_code=404)
+
+    await _schedule_fanvue(profile, store)
+
+    assert [call[0] for call in fanvue_updates.calls] == ["fv-1"]
+    assert FakeFanvueClient.calls == ["caption 1", "caption 2"]
+    row = store.publication("haru", Platform.FANVUE, WEEK, "day_1")
+    assert (row["status"], row["platform_post_id"]) == ("published", "fv-caption 1")
+
+
+@pytest.mark.asyncio
+async def test_a_failing_update_is_retried_as_an_update_and_keeps_the_post_id(
+    tmp_path, fanvue_updates
+):
+    from fanvue_api_client.posts import PostUpdateError
+
+    store = JobStore(":memory:")
+    profile = _fanvue_week(tmp_path, store)
+    fanvue_updates.errors["fv-1"] = PostUpdateError("fanvue is down", 503)
+
+    await _schedule_fanvue(profile, store)
+
+    assert [call[0] for call in fanvue_updates.calls] == ["fv-1"] * 3
+    assert FakeFanvueClient.calls == ["caption 2"]
+    row = store.publication("haru", Platform.FANVUE, WEEK, "day_1")
+    assert (row["status"], row["platform_post_id"]) == ("failed", "fv-1")
+    assert "fanvue is down" in row["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_past_due_replanned_fanvue_day_is_updated_without_a_publish_time(
+    tmp_path, fanvue_updates
+):
+    store = JobStore(":memory:")
+    profile = _fanvue_week(tmp_path, store)
+    day_1 = profile.platform_info[Platform.FANVUE].outputs_path / "publications"
+    (day_1 / WEEK / "day_1" / "upload_times.txt").write_text(
+        "2000-01-01T18:00:00Z", encoding="utf-8"
+    )
+
+    await _schedule_fanvue(profile, store)
+
+    assert fanvue_updates.calls == [("fv-1", ["pic.jpeg"], "caption 1", None)]
+
+
+@pytest.mark.asyncio
+async def test_update_fanvue_publication_uploads_new_media_then_patches_the_post(
+    monkeypatch, tmp_path
+):
+    from ai_content_pipeline.config import settings
+    from ai_content_pipeline.publishing import posting_scheduler
+
+    uploads: list[tuple[str, str]] = []
+    patches: list[dict] = []
+
+    async def upload_media(path, access_token):
+        uploads.append((path.name, access_token))
+        return f"m-{path.stem}"
+
+    async def update_post(api_base_url, post_uuid, access_token, **fields):
+        patches.append(
+            {"url": api_base_url, "uuid": post_uuid, "token": access_token, **fields}
+        )
+        return {"uuid": post_uuid}
+
+    class TokenManager:
+        async def ensure_valid_token(self):
+            return "token"
+
+    monkeypatch.setattr(posting_scheduler, "upload_media", upload_media)
+    monkeypatch.setattr(posting_scheduler, "update_post", update_post)
+    client = SimpleNamespace(token_manager=TokenManager())
+
+    result = await posting_scheduler.update_fanvue_publication(
+        client,
+        "fv-1",
+        [tmp_path / "a.jpeg", tmp_path / "b.jpeg"],
+        "new caption",
+        "2099-01-01T18:00:00Z",
+    )
+
+    assert result == {"uuid": "fv-1"}
+    assert uploads == [("a.jpeg", "token"), ("b.jpeg", "token")]
+    assert patches == [
+        {
+            "url": settings.fanvue_api_base_url,
+            "uuid": "fv-1",
+            "token": "token",
+            "text": "new caption",
+            "media_uuids": ["m-a", "m-b"],
+            "publish_at": "2099-01-01T18:00:00Z",
+        }
+    ]
