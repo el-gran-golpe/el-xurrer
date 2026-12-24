@@ -171,3 +171,18 @@ def test_pin_to_week_rejects_a_week_that_is_not_one_entry_per_day(days):
 
     with pytest.raises(ValueError):
         plan.pin_to_week(date(2026, 10, 12))
+
+
+def test_pin_to_week_checks_fixed_days_but_leaves_their_times_as_they_are():
+    """A day already published keeps the time it went out with."""
+    plan = _full_week(["2026-10-20T08:00:00Z"] * 7)
+
+    corrections = plan.pin_to_week(date(2026, 10, 12), fixed_days={1, 2})
+
+    assert [day.posts[0].upload_time for day in plan.days] == [
+        "2026-10-20T08:00:00Z",
+        "2026-10-20T08:00:00Z",
+    ] + [f"2026-10-{12 + n}T08:00:00Z" for n in range(2, 7)]
+    assert len(corrections) == 5
+    with pytest.raises(ValueError, match="Expected days 1-7"):
+        _full_week(["x"] * 6).pin_to_week(date(2026, 10, 12), fixed_days={1})

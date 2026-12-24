@@ -71,15 +71,17 @@ flowchart TD
     D -- yes --> HC{"fingerprint changed?"}
     HC -- no --> R["reuse"]
     HC -- yes --> FZ{"W already started, and not<br/>(days replaced, nothing published)?"}
-    FZ -- yes --> FR["frozen: left as is"]
+    FZ -- yes --> KD{"a day of W can still change?<br/>Meta: not published yet<br/>Fanvue: not out, nor due within 60 min"}
+    KD -- no --> FR["frozen: left as is"]
+    KD -- yes --> G
     FZ -- no --> G
-    D -- no --> G["ask the model for the plan"]
+    D -- no --> G["ask the model for the plan<br/>(W started: only the days that can change,<br/>the others given as fixed)"]
     G --> V{"valid?<br/>JSON, days 1-7, ≥1 post/day"}
     V -- "no, attempt < 5" --> X["exclude that model<br/>(5th attempt: DeepSeek only)"] --> G
     V -- "no, attempt 5" --> PF["plan_failed"]
     V -- yes --> RV{"AI reviewer"}
     RV -- "fail, attempt < 5" --> FB["ask again with its feedback"] --> G
-    RV -- "pass" --> VT["send it open to a veto<br/>until W's deadline"] --> SV["save plan<br/>previous week → history<br/>remove stale images"]
+    RV -- "pass" --> VT["send it open to a veto<br/>until W's deadline"] --> SV["save plan<br/>previous week → history<br/>remove stale images<br/>(kept days untouched)"]
     RV -- "doubt, or fail on attempt 5" --> ASK["ask a human for approval"] --> SV
   end
 
@@ -122,6 +124,15 @@ flowchart TD
 - **What triggers a re-plan.** Only a change in that plan's fingerprint:
   prompts, persona, P's notes, or week W of the chapter. Editing another week
   does not touch W.
+- **Started weeks.** Once W has started, a re-plan keeps the days already
+  out and plans only the others: on Meta the days published (or being
+  published), on Fanvue the days published whose time is past or less than
+  an hour away. The kept days go to the model as fixed context and are saved
+  as they are; their folders and images are never touched, and a day waits
+  to be published until its new images exist. A Fanvue day already scheduled
+  there that is planned again gets its post updated, not a second post.
+  With nothing left that can change, W is frozen. A rejected plan, or a
+  re-plan that failed, keeps the same days the next time.
 - **Sizes.** `story/config.json` holds `arc_weeks` (default 12) and
   `chapter_weeks` (default 4). Chapters tile the arc from its start; the last
   one may be shorter.

@@ -775,3 +775,150 @@ def test_before_save_sees_the_plan_first_and_a_failure_saves_nothing(
     assert seen == [(TARGET_WEEK_KEY, 1)]
     with pytest.raises(FileNotFoundError):
         repository_for(profile).get_week_plan(profile, Platform.META, TARGET_WEEK_KEY)
+
+
+# ---------------- partial plans: keep the days already published ----------------
+
+# Days 1 and 2 as they went out: their own content and times, even a time
+# `pin_to_week` would otherwise move.
+KEPT_DAYS = [
+    {
+        "day": 1,
+        "posts": [
+            {
+                "title": "Out already",
+                "caption": "published 1",
+                "upload_time": "2026-10-12T09:30:00Z",
+                "images": [{"image_description": "a beach"}],
+            }
+        ],
+    },
+    {
+        "day": 2,
+        "posts": [{"caption": "published 2", "upload_time": "2026-10-20T08:00:00Z"}],
+    },
+]
+
+
+def _plan_around_kept_days(
+    profile: Profile, platform: Platform = Platform.META, before_save=None
+) -> list:
+    kept = WeekPlan.from_planning_dict({TARGET_WEEK_KEY: KEPT_DAYS}).days
+    return PlanningManager(
+        template_profiles=[profile],
+        platform_name=platform,
+        use_initial_conditions=True,
+        repository=repository_for(profile),
+        target_week=TARGET_WEEK,
+        kept_days=kept,
+        before_save=before_save,
+    ).plan()
+
+
+def _expected_partial_plan(reply_days: list) -> WeekPlan:
+    expected = WeekPlan.from_planning_dict({"week_1": reply_days})
+    expected.week = TARGET_WEEK_KEY
+    expected.pin_to_week(TARGET_WEEK)
+    kept = WeekPlan.from_planning_dict({TARGET_WEEK_KEY: KEPT_DAYS}).days
+    expected.days = kept + [day for day in expected.days if day.day > 2]
+    return expected
+
+
+def test_a_partial_plan_keeps_the_given_days_and_asks_only_for_the_others(
+    profile: Profile,
+):
+    seen = []
+
+    _plan_around_kept_days(profile, before_save=lambda plan, _: seen.append(plan))
+
+    saved = repository_for(profile).get_week_plan(profile, Platform.META)
+    expected = _expected_partial_plan(PLANNING["week_1"])
+    assert saved == expected
+    assert seen == [expected]  # approvals see what is saved
+    storyline = FakeBaseLLM.instances[0].previous_storyline
+    assert storyline.startswith(
+        planning_manager_module.build_previous_storyline(
+            repository_for(profile),
+            profile,
+            Platform.META,
+            repository_for(profile).get_platform_profile(profile, Platform.META),
+            True,
+            TARGET_WEEK_KEY,
+        )
+    )
+    assert (
+        "## Days already published\nDays 1 and 2 of this week are already "
+        "published (or about to be) and stay exactly as they are:\n"
+        + json.dumps(KEPT_DAYS_DUMPED, ensure_ascii=False, indent=2)
+    ) in storyline
+    assert storyline.endswith(
+        "## Days to write\nWrite only days 3, 4, 5, 6 and 7 of this week, "
+        "continuing from the published days above and consistent with them. "
+        "Any other day in your answer is ignored."
+    )
+
+
+KEPT_DAYS_DUMPED = [
+    day.model_dump()
+    for day in WeekPlan.from_planning_dict({TARGET_WEEK_KEY: KEPT_DAYS}).days
+]
+
+
+def test_a_partial_plan_that_keeps_every_day_is_refused_before_asking(
+    profile: Profile,
+):
+    """A week whose every day is kept has nothing to plan (`run_plan` freezes
+    it instead): a clear error, never a prompt asking for no day."""
+    every_day = [
+        {"day": n, "posts": [{"caption": f"published {n}", "upload_time": ""}]}
+        for n in range(1, 8)
+    ]
+    kept = WeekPlan.from_planning_dict({TARGET_WEEK_KEY: every_day}).days
+
+    with pytest.raises(ValueError, match="every day of the week is kept"):
+        PlanningManager(
+            template_profiles=[profile],
+            platform_name=Platform.META,
+            use_initial_conditions=True,
+            repository=repository_for(profile),
+            target_week=TARGET_WEEK,
+            kept_days=kept,
+        )
+
+
+def test_a_partial_plan_takes_a_reply_with_only_the_missing_days(profile: Profile):
+    FakeBaseLLM.reply = {"week_1": PLANNING["week_1"][2:]}
+
+    outcome = _plan_around_kept_days(profile)[0]
+
+    saved = repository_for(profile).get_week_plan(profile, Platform.META)
+    assert saved == _expected_partial_plan(PLANNING["week_1"])
+    assert outcome.pinned_corrections == 5  # days 3-7, never the kept days
+
+
+def test_a_partial_plan_still_needs_every_missing_day(profile: Profile):
+    FakeBaseLLM.reply = {"week_1": PLANNING["week_1"][2:6]}  # no day 7
+    outputs = profile.platform_info[Platform.META].outputs_path
+
+    with pytest.raises(ValueError, match="Expected days 1-7"):
+        _plan_around_kept_days(profile)
+
+    assert list(outputs.iterdir()) == []
+
+
+def test_the_ai_reviewer_judges_only_the_days_a_partial_plan_wrote(
+    profile: Profile, reviewer
+):
+    from ai_content_pipeline.llm.review import ReviewStatus, Verdict
+
+    reviewer.verdicts = [Verdict(ReviewStatus.PASS, "")]
+
+    _plan_around_kept_days(profile, platform=Platform.FANVUE)
+
+    ((context, candidate, checks),) = reviewer.calls
+    assert context == FakeBaseLLM.instances[0].previous_storyline
+    assert "## Days already published" in context
+    assert [day["day"] for day in candidate["days"]] == [1, 2, 3, 4, 5, 6, 7]
+    assert checks == planning_manager_module._PLAN_CHECKS + [
+        planning_manager_module._KEPT_DAYS_CHECK
+    ]

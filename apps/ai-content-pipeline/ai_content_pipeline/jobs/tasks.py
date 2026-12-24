@@ -5,7 +5,16 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Collection, Iterator, Type, Union
+from typing import (
+    Any,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Type,
+    Union,
+)
 
 from loguru import logger
 
@@ -30,7 +39,13 @@ from ai_content_pipeline.integrations.meta.graph_api import MetaPublisher
 from ai_content_pipeline.jobs import approvals
 from ai_content_pipeline.jobs.generation_backend import GenerationBackend
 from ai_content_pipeline.jobs.queue import Job, Queue
-from ai_content_pipeline.jobs.store import JobEventKind, JobStatus, JobStore, JobType
+from ai_content_pipeline.jobs.store import (
+    JobEventKind,
+    JobStatus,
+    JobStore,
+    JobType,
+    PublicationStatus,
+)
 from ai_content_pipeline.llm.review import ImageReviewer, ReviewStatus, Verdict
 from ai_content_pipeline.llm.utils.utils import planning_week_start
 from ai_content_pipeline.planning.planning_manager import (
@@ -46,6 +61,7 @@ from ai_content_pipeline.planning.story_manager import (
 )
 from ai_content_pipeline.profiles.repository import ProfileRepository
 from ai_content_pipeline.publishing.posting_scheduler import (
+    FANVUE_EDIT_MARGIN,
     PostingScheduler,
     is_due,
     read_upload_time,
@@ -214,6 +230,90 @@ def _running(store: JobStore, job_id: str) -> Iterator[None]:
     store.mark_done(job_id)
 
 
+# A Fanvue day whose upload time is past or this close is kept as it is by a
+# re-plan of its week: its post is out, or about to go out, and is not edited.
+def kept_days(
+    store: JobStore,
+    profile: Profile,
+    platform: Platform,
+    week: str,
+    days: Iterable[int],
+    now: datetime,
+) -> set[int]:
+    """
+    The days (numbers, out of `days`) of a started week that a re-plan keeps
+    as they are, because they are already out: the planner writes only the
+    others, around them, and the fan-out never touches their folders.
+
+    On Meta, which posts each day at its time, a day published or being
+    published. On Fanvue, which gets the whole week at once, a day published
+    whose upload time is past or less than `FANVUE_EDIT_MARGIN` away (later
+    ones are only scheduled, and their posts are updated), whose existing
+    post is that close (it went out before its replacement was ready, so the
+    day folder's time is not the post's), or published without a known post
+    id, which could not be updated.
+    """
+    week_folder = _publications_dir(profile, platform) / week
+    kept: set[int] = set()
+    for day in days:
+        row = store.publication(profile.name, platform, week, f"day_{day}")
+        if row is None:
+            continue
+        status = PublicationStatus(row["status"])
+        if platform is Platform.META:
+            if status in (PublicationStatus.PUBLISHED, PublicationStatus.PUBLISHING):
+                kept.add(day)
+        elif (
+            status is PublicationStatus.PUBLISHED
+            and (
+                row["platform_post_id"] is None
+                or _goes_out_by(week_folder / f"day_{day}", now + FANVUE_EDIT_MARGIN)
+            )
+        ) or (
+            # Whatever its status: a day outdated again before its schedule
+            # ran is out once its old post went out.
+            row["platform_post_id"] is not None
+            and row["goes_out_at"] is not None
+            and datetime.fromisoformat(row["goes_out_at"])
+            <= now.astimezone(timezone.utc) + FANVUE_EDIT_MARGIN
+        ):
+            kept.add(day)
+    return kept
+
+
+def _goes_out_by(day_folder: Path, when: datetime) -> bool:
+    try:
+        return is_due(read_upload_time(day_folder), when)
+    except (OSError, ValueError):
+        # An unknown time may be past: never edit a post that may be out.
+        return True
+
+
+def _outdate_replanned_posts(
+    store: JobStore, profile: Profile, week: str, days: Iterable[int]
+) -> None:
+    """Re-planned Fanvue days already sent to Fanvue: the next `schedule`
+    updates their posts with the new plan (`JobStore.mark_outdated`). Meta
+    has nothing to update: a re-plan keeps every Meta day already out.
+    Each records when its existing post goes out, read before the fan-out
+    rewrites the day folder, so the post is left alone once that comes."""
+    week_folder = _publications_dir(profile, Platform.FANVUE) / week
+    for day in days:
+        try:
+            goes_out_at: datetime | None = read_upload_time(week_folder / f"day_{day}")
+        except (OSError, ValueError):
+            goes_out_at = None
+        if store.mark_outdated(
+            profile.name, Platform.FANVUE, week, f"day_{day}", goes_out_at
+        ):
+            logger.info(
+                "{} fanvue {} day_{} was planned again; its post will be updated",
+                profile.name,
+                week,
+                day,
+            )
+
+
 async def run_plan(
     job: Job,
     store: JobStore,
@@ -229,7 +329,8 @@ async def run_plan(
 
     A `plan` already `done` with unchanged inputs is not re-planned, but the
     fan-out still runs: that is what makes a resumed run re-enqueue only the
-    images it never finished.
+    images it never finished. In a week that has started, a re-plan keeps
+    the days already out (`kept_days`) and plans only the others.
 
     Week chaining (`--weeks N`) is no longer this function's job: the
     "story" step (`run_story`) owns the chain of weeks per profile and only
@@ -257,15 +358,19 @@ async def run_plan(
 
     # A plan held for the AI reviewer's doubt and then rejected is planned
     # again, even in a week that has started: being held, it never got its
-    # images, so none of it was published.
+    # images, so none of it was published (days an earlier plan of the week
+    # already published are kept, see below).
     plan_slot = approvals.plan_subject(platform, week)
     rejected = approvals.is_rejected(store, approvals.PLAN, profile.name, plan_slot)
     # Days rejected (or vetoed) and written again: `run_schedule` held the
     # whole week while the new days waited, so a plan made before they were
     # approved is planned again from them, even once started, while none of
-    # the week is out. Once planned from them, the week freezes as usual.
+    # the week is out. Once planned from them, a later change of its inputs
+    # plans again only the days not out yet, as for any started week.
     days = store.latest_approval(approvals.CHAPTER_WEEK, profile.name, week)
-    planned_at = store.last_event_at(job.id, [JobEventKind.PLAN_DONE])
+    planned_at = store.last_event_at(
+        job.id, [JobEventKind.PLAN_DONE, JobEventKind.PLAN_PARTIAL]
+    )
     days_replaced = (
         days is not None
         and days["status"] == approvals.ApprovalStatus.APPROVED.value
@@ -276,19 +381,40 @@ async def run_plan(
         and not store.published_days(profile.name, platform, week)
     )
 
-    # Frozen weeks: a `plan` already `done` whose Monday has already arrived
-    # is never re-planned, even if its hash changed — the week has already
-    # started, so rewriting it would contradict what may already be
-    # published. Checked *before* `store.create()`, which would otherwise
-    # reset a stale-hash DONE job to PENDING and lose this distinction. An
-    # unchanged hash is not "frozen", just reused like any other done week.
-    frozen = (
-        not rejected
-        and not days_replaced
-        and store.status(job.id) is JobStatus.DONE
+    # A week that has started keeps what is already out: when it is planned
+    # again (its inputs changed, a human rejected its plan, or an earlier
+    # re-plan failed or was cut off), only the days that can still change
+    # are planned, around the others (`kept_days`); when none can, the week
+    # is frozen as it is. Checked *before* `store.create()`, which would
+    # otherwise reset the job and lose that distinction. An unchanged hash
+    # of a `done` plan is not a re-plan, just reused like any other done
+    # week; a week whose days were replaced published nothing, so it is
+    # planned again whole, and so is one never planned before.
+    status_before = store.status(job.id)
+    old_plan: WeekPlan | None = None
+    kept: set[int] = set()
+    if (
+        not days_replaced
+        and (
+            rejected
+            or status_before is not JobStatus.DONE
+            or store.params_hash(job.id) != _hash(inputs)
+        )
         and date.fromisoformat(week) <= date.today()
-        and store.params_hash(job.id) != _hash(inputs)
-    )
+    ):
+        with contextlib.suppress(FileNotFoundError):
+            old_plan = repository.get_week_plan(profile, platform, week)
+    if old_plan is not None:
+        kept = kept_days(
+            store,
+            profile,
+            platform,
+            week,
+            (day.day for day in old_plan.days),
+            datetime.now(timezone.utc),
+        )
+    frozen = old_plan is not None and kept == {day.day for day in old_plan.days}
+    new_plan: WeekPlan | None = None
 
     if frozen:
         logger.warning(
@@ -307,6 +433,11 @@ async def run_plan(
             week,
             JobEventKind.PLAN_FROZEN,
         )
+        if status_before is not JobStatus.DONE:
+            # An earlier re-plan failed or was cut off, and nothing of the
+            # week is left to plan: its saved plan is the one that stays.
+            store.create(job.id, JobType.PLAN, profile.name, platform, _hash(inputs))
+            store.mark_done(job.id)
         replanned = False
     else:
         status = store.create(
@@ -315,6 +446,16 @@ async def run_plan(
         replanned = status is not JobStatus.DONE or rejected
         if rejected:
             logger.info("Plan {} was rejected; planning it again", job.id)
+
+        if replanned and kept:
+            logger.info(
+                "Week {} for {} {} has started: planning again all but days {}, "
+                "which are already out",
+                week,
+                profile.name,
+                platform.value,
+                sorted(kept),
+            )
 
         if not replanned:
             logger.info(
@@ -354,6 +495,11 @@ async def run_plan(
                                 loop=asyncio.get_running_loop(),
                                 requests=requests,
                             ),
+                            kept_days=[
+                                day
+                                for day in (old_plan.days if old_plan else [])
+                                if day.day in kept
+                            ],
                         ).plan
                     )
             except Exception as e:
@@ -375,6 +521,7 @@ async def run_plan(
                 "{} planning done for {} week {}.", platform.name, profile.name, week
             )
             outcome = outcomes[0]
+            new_plan = repository.get_week_plan(profile, platform, week)
             store.record_event(
                 run_id,
                 job.id,
@@ -382,7 +529,7 @@ async def run_plan(
                 profile.name,
                 platform,
                 week,
-                JobEventKind.PLAN_DONE,
+                JobEventKind.PLAN_PARTIAL if kept else JobEventKind.PLAN_DONE,
                 detail={
                     "attempt": outcome.attempt,
                     "max_attempts": outcome.max_attempts,
@@ -391,7 +538,17 @@ async def run_plan(
                     "pinned_corrections": outcome.pinned_corrections,
                 }
                 # Why the AI reviewer doubted it or rejected it every time.
-                | ({"review": outcome.review} if outcome.review else {}),
+                | ({"review": outcome.review} if outcome.review else {})
+                | (
+                    {
+                        "kept_days": sorted(kept),
+                        "replanned_days": sorted(
+                            day.day for day in new_plan.days if day.day not in kept
+                        ),
+                    }
+                    if kept
+                    else {}
+                ),
             )
             for invalid_error in outcome.invalid_attempts:
                 store.record_event(
@@ -405,21 +562,24 @@ async def run_plan(
                     detail={"error": invalid_error},
                 )
 
-    if replanned:
-        _remove_stale_images(
-            profile,
-            platform,
-            repository.get_week_plan(profile, platform, week),
-            store,
-            run_id,
-        )
+    if new_plan is not None:
+        _remove_stale_images(profile, platform, new_plan, store, run_id, kept)
+        if platform is Platform.FANVUE:
+            _outdate_replanned_posts(
+                store,
+                profile,
+                week,
+                (day.day for day in new_plan.days if day.day not in kept),
+            )
 
     if not approvals.is_approved(store, approvals.PLAN, profile.name, plan_slot):
         # No images, so no `schedule` either: nothing of it is published.
         logger.info("Plan {} waits for approval; its images wait too", job.id)
         return
 
-    await _fan_out_images(profile, platform, week, store, queue, repository, run_id)
+    await _fan_out_images(
+        profile, platform, week, store, queue, repository, run_id, kept
+    )
 
 
 _REPLANNED_REASON = (
@@ -1235,12 +1395,18 @@ def _record_ahead_failure(
 
 
 def _planned_images(
-    profile: Profile, platform: Platform, plan: WeekPlan
+    profile: Profile,
+    platform: Platform,
+    plan: WeekPlan,
+    skip_days: Collection[int] = (),
 ) -> list[tuple[Path, ImageSpec]]:
-    """Every image this plan calls for, as (output_path, spec) pairs."""
+    """Every image this plan calls for, as (output_path, spec) pairs, leaving
+    out the days in `skip_days`."""
     week_folder = _publications_dir(profile, platform) / plan.week
     images: list[tuple[Path, ImageSpec]] = []
     for day in plan.days:
+        if day.day in skip_days:
+            continue
         day_folder = week_folder / f"day_{day.day}"
         for publication in _parse_day(day):
             for spec in publication.images:
@@ -1250,12 +1416,47 @@ def _planned_images(
     return images
 
 
+def _forget_dropped_image_jobs(
+    profile: Profile,
+    platform: Platform,
+    week: str,
+    plan: WeekPlan,
+    store: JobStore,
+    run_id: str,
+) -> None:
+    """Forgets the unfinished image jobs of `week` that `plan` no longer
+    calls for: an image a re-plan renamed before it was generated. Nothing
+    would ever generate it, so its job would hold its day and ask for the
+    GPU for good (`_remove_stale_images` only forgets the job of an image
+    whose file exists)."""
+    planned = {
+        _image_job_id(profile, platform, path)
+        for path, _ in _planned_images(profile, platform, plan)
+    }
+    for job_id in store.unfinished_jobs(_image_jobs_prefix(profile, platform, week)):
+        if job_id in planned:
+            continue
+        logger.info("Forgetting {}: the plan of week {} dropped it", job_id, week)
+        store.forget(job_id)
+        store.record_event(
+            run_id,
+            job_id,
+            JobType.GENERATE_IMAGE,
+            profile.name,
+            platform,
+            week,
+            JobEventKind.IMAGE_STALE_REMOVED,
+            detail={"reason": "the plan no longer calls for it"},
+        )
+
+
 def _remove_stale_images(
     profile: Profile,
     platform: Platform,
     plan: WeekPlan,
     store: JobStore,
     run_id: str,
+    kept: Collection[int] = (),
 ) -> None:
     """
     Called right after a week was actually (re)planned (not the "already
@@ -1264,13 +1465,19 @@ def _remove_stale_images(
     `publications/{week}/day_*/` that `PostingScheduler` would otherwise glob
     and publish alongside the new ones. Only this week's own day folders are
     touched; `captions.txt`/`upload_times.txt` are untouched (`DirectoryManager`
-    rewrites those) and so are other weeks' folders.
+    rewrites those) and so are other weeks' folders and the folders of the
+    `kept` days, which a partial re-plan leaves as they are.
     """
     week_folder = _publications_dir(profile, platform) / plan.week
     if not week_folder.is_dir():
         return
     expected = {path for path, _ in _planned_images(profile, platform, plan)}
-    for day_folder in sorted(p for p in week_folder.glob("day_*") if p.is_dir()):
+    kept_folders = {f"day_{day}" for day in kept}
+    for day_folder in sorted(
+        p
+        for p in week_folder.glob("day_*")
+        if p.is_dir() and p.name not in kept_folders
+    ):
         images = (
             list(day_folder.glob("*.jpeg"))
             + list(day_folder.glob("*.jpg"))
@@ -1316,14 +1523,19 @@ async def _fan_out_images(
     queue: Queue,
     repository: ProfileRepository,
     run_id: str,
+    kept: Collection[int] = (),
 ) -> None:
+    """Writes the week's day folders and enqueues the images still missing.
+    The `kept` days of a partial re-plan are left alone: their folders,
+    captions, upload times and images, and their image jobs."""
     plan = repository.get_week_plan(profile, platform, week)
     planning_hash = _hash(plan.model_dump_json())
     publications_dir = _publications_dir(profile, platform)
+    _forget_dropped_image_jobs(profile, platform, week, plan, store, run_id)
 
     # captions.txt / upload_times.txt belong to the plan node, not to any
     # image: schedule reads them, so they must exist before any child runs.
-    DirectoryManager(publications_dir).create_structure(plan)
+    DirectoryManager(publications_dir).create_structure(plan, skip_days=kept)
 
     children: list[ImageJob] = [
         ImageJob(
@@ -1334,10 +1546,8 @@ async def _fan_out_images(
             output_path=output_path,
             planning_hash=planning_hash,
         )
-        for output_path, spec in _planned_images(profile, platform, plan)
+        for output_path, spec in _planned_images(profile, platform, plan, kept)
     ]
-
-    store.init_counter(_group_key(profile, platform, planning_hash), len(children))
 
     pending: list[tuple[str, ImageJob]] = []
     for child in children:
@@ -1399,6 +1609,11 @@ async def _fan_out_images(
                     detail={"path": str(child.output_path), "reason": reason},
                 )
             pending.append((job_id, child))
+
+    # Only the images still to generate count down: one already done (left
+    # as it was by a re-plan) never decrements, and would otherwise keep the
+    # `schedule` from being enqueued until a later run.
+    store.init_counter(_group_key(profile, platform, planning_hash), len(pending))
 
     logger.info(
         "{} {}: {}/{} images to generate",
@@ -1673,12 +1888,16 @@ async def enqueue_current_week_schedules(
 
     - Its unfinished `schedule` jobs (`pending`, `running` or `failed`) are
       enqueued again: its days are published by several runs over the week.
+      Its `plan` is enqueued too while an image of the week was rejected or
+      is still to generate (a re-plan of the week in progress left some to
+      generate): only the plan's fan-out enqueues images.
     - A platform whose `plan` is `done` but has no `schedule` row yet (its
       images never all finished, e.g. ComfyUI was down through Monday) gets
       its `plan` enqueued again instead, since its `schedule` cannot start
-      before its images exist: that reuses the saved plan (a started week
-      is never re-planned) and fans out only the missing images, whose
-      fan-in then enqueues the `schedule`.
+      before its images exist: that reuses the saved plan (or, if its inputs
+      changed, plans again only the days not out yet, see `kept_days`) and
+      fans out only the missing images, whose fan-in then enqueues the
+      `schedule`.
 
     On a Monday the week in progress is the planning target itself, and its
     own chain does all this; doing it here too would run two jobs for one
@@ -1706,10 +1925,18 @@ async def enqueue_current_week_schedules(
             if status is JobStatus.DONE:
                 continue
             week_folder = _publications_dir(profile, platform) / week
+            # Only the plan's fan-out enqueues an image: a rejected one, or
+            # one a re-plan of this week left to generate. The schedule still
+            # publishes the days it does not hold.
             if approvals.rejected_images(store, profile.name, platform, week_folder):
-                # Only the plan's fan-out generates a rejected image again;
-                # the schedule still publishes the days it does not hold.
                 logger.info("Generating rejected images of {} again", job_id)
+                regenerate = True
+            elif store.unfinished_jobs(_image_jobs_prefix(profile, platform, week)):
+                logger.info("Generating the missing images of {}", job_id)
+                regenerate = True
+            else:
+                regenerate = False
+            if regenerate:
                 await queue.enqueue(
                     JobType.PLAN.value,
                     Job(id=plan_job_id(profile, platform, week), payload=payload),
@@ -1730,6 +1957,16 @@ class PublicationIncomplete(Exception):
     """A `schedule` job ended with days of its week not published."""
 
 
+# Why a `schedule` holds a day: an image of it waits for a human, or is still
+# to generate. Each says it for one day, then for several.
+_APPROVAL = "approval"
+_IMAGES = "images"
+_WAITS_FOR = {
+    _APPROVAL: ("waits for an image approval", "wait for an image approval"),
+    _IMAGES: ("waits for its images", "wait for their images"),
+}
+
+
 def _not_yet_due(day_folder: Path, now: datetime) -> bool:
     try:
         return not is_due(read_upload_time(day_folder), now)
@@ -1743,12 +1980,14 @@ def _raise_if_unpublished(
     payload: ProfileJob,
     wait_for_upload_time: bool = True,
     started_at: datetime | None = None,
-    held: Collection[str] = (),
+    held: Mapping[str, str] | None = None,
 ) -> None:
     """
     Fails the `schedule` job unless every `day_N` folder of its week is
-    `published` in the store, or `held` (an image of it waits for a human
-    approval: the job waits for it, like a day not due yet). `PostingScheduler` logs and moves on when a day
+    `published` in the store, or `held` (day folder name -> why: an image of
+    it waits for a human approval or is still being generated, see
+    `_WAITS_FOR`; the job waits for it, like a day
+    not due yet). `PostingScheduler` logs and moves on when a day
     fails (or its folder is invalid), so without this check the job would
     end `done` with posts missing; `failed` makes the next `jobs run` retry
     it (`JobStore.create` resets `failed` to `pending`), and the store skips
@@ -1774,11 +2013,17 @@ def _raise_if_unpublished(
     unpublished = days - store.published_days(
         payload.profile.name, payload.platform, payload.week
     )
+    held = held or {}
     missing = sorted(unpublished - set(held))
     if unpublished and not missing:
+        reasons = "; ".join(
+            f"{', '.join(waiting)} {plural}"
+            for reason, (_, plural) in _WAITS_FOR.items()
+            if (waiting := sorted(d for d in unpublished if held[d] == reason))
+        )
         raise ScheduleWaiting(
             f"{payload.profile.name} {payload.platform.value} week {payload.week}: "
-            f"{', '.join(sorted(unpublished))} wait for an image approval"
+            f"{reasons}"
         )
     if (
         missing
@@ -1806,6 +2051,7 @@ async def run_schedule(
     publisher: Publisher,
     run_id: str,
     wait_for_upload_time: bool = True,
+    repository: ProfileRepository | None = None,
 ) -> None:
     """
     Uploads/schedules one profile+platform, same call as pipeline.schedule,
@@ -1836,10 +2082,22 @@ async def run_schedule(
     started_at = datetime.now(timezone.utc)
     week_folder = _publications_dir(payload.profile, payload.platform) / payload.week
 
-    def held() -> set[str]:
-        return approvals.held_image_days(
-            store, payload.profile.name, payload.platform, week_folder
+    def held() -> dict[str, str]:
+        """Each held day folder name, and why it waits (`_WAITS_FOR`)."""
+        days = dict.fromkeys(_days_generating(store, payload, repository), _IMAGES)
+        days.update(
+            dict.fromkeys(
+                approvals.held_image_days(
+                    store, payload.profile.name, payload.platform, week_folder
+                ),
+                _APPROVAL,
+            )
         )
+        return days
+
+    def holds(day_folder: Path) -> str | None:
+        reason = held().get(day_folder.name)
+        return _WAITS_FOR[reason][0] if reason is not None else None
 
     try:
         with _running(store, job.id):
@@ -1859,7 +2117,7 @@ async def run_schedule(
                     weeks={payload.week},
                     job_store=store,
                     wait_for_upload_time=wait_for_upload_time,
-                    holds=lambda day_folder: day_folder.name in held(),
+                    holds=holds,
                 ).upload()
             except BaseException:
                 approvals.reopen_vetoes(
@@ -1906,6 +2164,47 @@ async def run_schedule(
         payload.week,
         JobEventKind.SCHEDULE_DONE,
     )
+
+
+def _image_jobs_prefix(profile: Profile, platform: Platform, week: str) -> str:
+    """The prefix of every `generate_image` job id of one week."""
+    return f"{JobType.GENERATE_IMAGE.value}:{profile.name}:{platform.value}:{week}/"
+
+
+def _days_generating(
+    store: JobStore, payload: ProfileJob, repository: ProfileRepository | None
+) -> set[str]:
+    """The day folders of a `schedule`'s week with an image still to
+    generate: a re-plan of a week in progress regenerates some days while
+    the others keep publishing, and such a day waits for its images like one
+    waiting for an image approval.
+
+    Only the images the week's current plan calls for count: a re-plan that
+    renames an image leaves the old one's job unfinished for good, since
+    nothing generates an image no plan calls for. Without a `repository`, or
+    a plan to read, every unfinished image job of the week counts."""
+    profile, platform, week = payload.profile, payload.platform, payload.week
+    prefix = _image_jobs_prefix(profile, platform, week)
+    unfinished = store.unfinished_jobs(prefix)
+    if unfinished and repository is not None:
+        try:
+            plan = repository.get_week_plan(profile, platform, week)
+        except (OSError, ValueError) as e:
+            logger.warning(
+                "Could not read the plan of {} {} {} ({}); every unfinished "
+                "image job holds its day",
+                profile.name,
+                platform.value,
+                week,
+                e,
+            )
+        else:
+            planned = {
+                _image_job_id(profile, platform, path)
+                for path, _ in _planned_images(profile, platform, plan)
+            }
+            unfinished = [job_id for job_id in unfinished if job_id in planned]
+    return {job_id[len(prefix) :].split("/", 1)[0] for job_id in unfinished}
 
 
 def _wait_for_week_approvals(store: JobStore, payload: ProfileJob) -> None:

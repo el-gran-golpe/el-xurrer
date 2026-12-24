@@ -60,6 +60,8 @@ async def _run_handlers(tmp_path, monkeypatch, jobs, **register_kwargs):
 
     async def fake_schedule(job, store, publisher, run_id, **kwargs):
         calls.append(("schedule", job.id))
+        if kwargs.get("repository") is not None:
+            calls.append(("schedule_repository", kwargs["repository"]))
 
     monkeypatch.setattr(jobs_cli, "run_generate_image", fake_generate)
     monkeypatch.setattr(jobs_cli, "run_schedule", fake_schedule)
@@ -69,7 +71,7 @@ async def _run_handlers(tmp_path, monkeypatch, jobs, **register_kwargs):
         queue,
         store,
         register_kwargs.pop("backends", {}),
-        repository=None,
+        repository=register_kwargs.pop("repository", None),
         use_initial_conditions=True,
         refresh_model_cache=False,
         schedule_concurrency=1,
@@ -131,3 +133,27 @@ def test_meta_auth_failures_names_the_failing_profiles_without_raising(monkeypat
     failing = jobs_cli.meta_auth_failures([_profile("good"), _profile("bad")])
 
     assert failing == frozenset({"bad"})
+
+
+@pytest.mark.asyncio
+async def test_a_schedule_gets_the_repository_to_read_its_week_plan(
+    tmp_path, monkeypatch
+):
+    """`run_schedule` reads the week's plan, so that only the images it calls
+    for hold a day (see `tasks._days_generating`)."""
+    repository = SimpleNamespace(name="repository")
+    job = Job(
+        id="schedule:haru:fanvue",
+        payload=SimpleNamespace(
+            profile=_profile("haru"), platform=Platform.FANVUE, week="2026-12-14"
+        ),
+    )
+
+    calls = await _run_handlers(
+        tmp_path, monkeypatch, [(JobType.SCHEDULE, job)], repository=repository
+    )
+
+    assert calls == [
+        ("schedule", "schedule:haru:fanvue"),
+        ("schedule_repository", repository),
+    ]

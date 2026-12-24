@@ -27,6 +27,7 @@ FAILURE_KINDS = frozenset(
 RECOVERY_KINDS = frozenset(
     {
         "plan_done",
+        "plan_partial",
         "plan_reused",
         "image_generated",
         "image_reused",

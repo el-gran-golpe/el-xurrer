@@ -215,6 +215,7 @@ def register_handlers(
             PUBLISHERS[job.payload.platform],
             run_id,
             wait_for_upload_time=wait_for_upload_time,
+            repository=repository,
         )
 
     queue.register(JobType.STORY.value, handle_story, concurrency=1)

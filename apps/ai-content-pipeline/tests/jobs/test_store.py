@@ -1,7 +1,9 @@
+import pytest
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
 from ai_content_pipeline.domain.types import Platform
+from ai_content_pipeline.jobs import store as store_module
 from ai_content_pipeline.jobs.store import (
     JobEventKind,
     JobStatus,
@@ -695,3 +697,193 @@ def test_a_veto_closed_meanwhile_cannot_be_rejected(tmp_path):
 
     assert not store.decide_approval(veto, "rejected", "cli")
     assert store.decide_approval(veto, "approved", "cli")
+
+
+# ---------------- re-planned days ----------------
+
+
+def test_an_outdated_day_is_no_longer_published_but_keeps_its_post_id():
+    """A re-plan replaced a day already on Fanvue: the next schedule must
+    update its post, so it leaves `published_days` and keeps the post id."""
+    store = _store()
+    key = ("haru", Platform.FANVUE, "2026-10-12", "day_4")
+    store.mark_publishing(*key)
+    store.mark_published(*key, platform_post_id="fv-4")
+
+    assert store.mark_outdated(*key) is True
+
+    row = store.publication(*key)
+    assert row["status"] == PublicationStatus.OUTDATED.value
+    assert row["platform_post_id"] == "fv-4"
+    assert row["attempts"] == 1
+    assert store.published_days(*key[:3]) == set()
+
+
+def test_only_a_published_day_with_a_post_id_can_be_outdated():
+    store = _store()
+    week = ("haru", Platform.FANVUE, "2026-10-12")
+    store.mark_published(*week, "day_1", note="seeded")  # no post id
+    store.mark_publishing(*week, "day_2")
+    store.mark_publication_failed(*week, "day_3", "boom")
+
+    assert [store.mark_outdated(*week, day) for day in ("day_1", "day_2")] == [
+        False,
+        False,
+    ]
+    assert store.mark_outdated(*week, "day_3") is False
+    assert store.mark_outdated(*week, "day_9") is False
+    assert store.publication_status(*week, "day_1") is PublicationStatus.PUBLISHED
+    assert store.publication_status(*week, "day_2") is PublicationStatus.PUBLISHING
+
+
+def test_unfinished_jobs_lists_the_ids_under_a_prefix_not_done():
+    store = _store()
+    prefix = "generate_image:haru:meta:2026-10-12/"
+    for job_id in ("day_1/a_0.jpeg", "day_2/b_0.jpeg", "day_3/c_0.jpeg"):
+        store.create(prefix + job_id, JobType.GENERATE_IMAGE, "haru", Platform.META)
+    store.mark_done(prefix + "day_1/a_0.jpeg")
+    store.mark_failed(prefix + "day_3/c_0.jpeg", "comfy exploded")
+    store.create(
+        "generate_image:haru:meta:2026-10-19/day_1/d_0.jpeg",
+        JobType.GENERATE_IMAGE,
+        "haru",
+        Platform.META,
+    )
+    # `_` is a LIKE wildcard: it must match itself only.
+    store.create(
+        "generate_image:haru:meta:2026-10-12Xday_1/e_0.jpeg",
+        JobType.GENERATE_IMAGE,
+        "haru",
+        Platform.META,
+    )
+
+    assert store.unfinished_jobs(prefix) == [
+        prefix + "day_2/b_0.jpeg",
+        prefix + "day_3/c_0.jpeg",
+    ]
+
+
+def test_a_partial_plan_event_can_be_recorded():
+    store = _store()
+    run_id = store.start_run({})
+
+    store.record_event(
+        run_id,
+        "plan:haru:meta:2026-10-12",
+        JobType.PLAN,
+        "haru",
+        Platform.META,
+        "2026-10-12",
+        JobEventKind.PLAN_PARTIAL,
+        detail={"kept_days": [1, 2], "replanned_days": [3, 4, 5, 6, 7]},
+    )
+
+    (event,) = store.events_for_run(run_id)
+    assert event["kind"] == "plan_partial"
+
+
+def _db_before_partial_replans(tmp_path):
+    """A DB whose `job_events` kinds predate `plan_partial` and whose
+    `publications` statuses predate `outdated`, with one row in each."""
+    db_path = tmp_path / "state.db"
+    JobStore(db_path).close()
+    conn = sqlite3.connect(str(db_path))
+    for table, new_value in (
+        ("job_events", "'plan_partial',\n"),
+        ("publications", ", 'outdated'"),
+    ):
+        (sql,) = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table,),
+        ).fetchone()
+        conn.execute(f"DROP TABLE {table}")
+        conn.execute(sql.replace(new_value, ""))
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_job_events_run_id ON job_events (run_id)"
+    )
+    conn.execute(
+        "INSERT INTO job_events "
+        "(run_id, job_id, type, profile, platform, week, kind, detail, created_at) "
+        "VALUES ('run-old', 'plan:haru:meta:2026-10-12', 'plan', 'haru', 'meta', "
+        "'2026-10-12', 'plan_frozen', NULL, '2026-10-12T00:00:00+00:00')"
+    )
+    conn.execute(
+        "INSERT INTO publications (profile, platform, week, day, status, "
+        "platform_post_id, attempts, error, note, updated_at) VALUES "
+        "('haru', 'fanvue', '2026-10-12', 'day_4', 'published', 'fv-4', 2, NULL, "
+        "NULL, '2026-10-12T00:00:00+00:00')"
+    )
+    conn.commit()
+    conn.close()
+    return db_path
+
+
+def test_schema_upgrades_job_events_and_publications_for_partial_replans(tmp_path):
+    """SQLite cannot ALTER a CHECK constraint: a DB whose `job_events` kinds
+    predate `plan_partial` and whose `publications` statuses predate
+    `outdated` gets both tables rebuilt, keeping every row and the
+    `job_events` index."""
+    db_path = _db_before_partial_replans(tmp_path)
+
+    store = JobStore(db_path)
+
+    (old,) = store.events_for_run("run-old")
+    assert old["kind"] == "plan_frozen"
+    row = store.publication("haru", Platform.FANVUE, "2026-10-12", "day_4")
+    assert (row["status"], row["platform_post_id"], row["attempts"]) == (
+        "published",
+        "fv-4",
+        2,
+    )
+    assert store.mark_outdated("haru", Platform.FANVUE, "2026-10-12", "day_4")
+    run_id = store.start_run({})
+    store.record_event(
+        run_id,
+        "plan:haru:meta:2026-10-12",
+        JobType.PLAN,
+        "haru",
+        Platform.META,
+        "2026-10-12",
+        JobEventKind.PLAN_PARTIAL,
+    )
+    indexes = {row[1] for row in store._conn.execute("PRAGMA index_list(job_events)")}
+    assert "idx_job_events_run_id" in indexes
+
+
+def test_a_schema_upgrade_that_fails_halfway_leaves_the_db_as_it_was(
+    tmp_path, monkeypatch
+):
+    """The tables are rebuilt in one transaction: a run that fails (or dies)
+    after renaming `publications` out of the way must not leave an empty
+    table in its place, or the next run would see no day as published and
+    post them again."""
+    db_path = _db_before_partial_replans(tmp_path)
+    marker, _ = store_module._REBUILT_TABLES["publications"]
+    monkeypatch.setitem(
+        store_module._REBUILT_TABLES,
+        "publications",
+        (marker, "profile, platform, week, day, no_such_column"),
+    )
+
+    with pytest.raises(sqlite3.OperationalError):
+        JobStore(db_path)
+
+    conn = sqlite3.connect(str(db_path))
+    tables = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    assert "publications_old" not in tables
+    assert "job_events_old" not in tables
+    assert conn.execute(
+        "SELECT status, platform_post_id FROM publications WHERE day = 'day_4'"
+    ).fetchall() == [("published", "fv-4")]
+    assert conn.execute(
+        "SELECT kind FROM job_events WHERE run_id = 'run-old'"
+    ).fetchall() == [("plan_frozen",)]
+    conn.close()
+
+    monkeypatch.undo()
+    store = JobStore(db_path)
+    row = store.publication("haru", Platform.FANVUE, "2026-10-12", "day_4")
+    assert (row["status"], row["platform_post_id"]) == ("published", "fv-4")
