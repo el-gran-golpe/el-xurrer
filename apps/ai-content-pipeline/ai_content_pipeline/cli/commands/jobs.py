@@ -22,7 +22,7 @@ from ai_content_pipeline.integrations.meta.graph_api import (
     MetaPublisher,
     validate_meta_profile_auth,
 )
-from ai_content_pipeline.jobs import approvals, report
+from ai_content_pipeline.jobs import approvals, gpu, report
 from ai_content_pipeline.jobs.generation_backend import (
     GenerationBackend,
     LocalComfyBackend,
@@ -94,9 +94,11 @@ def register_handlers(
     meta_unavailable: frozenset[str] = frozenset(),
     wait_for_upload_time: bool = True,
     llm_retry_after: timedelta | None = None,
+    may_generate: Callable[[], bool] | None = None,
 ) -> None:
     """
-    Wires the 4 job types onto the queue. Concurrency is decided here, per
+    Wires the 4 job types onto the queue. `may_generate`, when given, is
+    asked before each image (a paused GPU session leaves the rest pending). Concurrency is decided here, per
     type, because it is a property of the resource each type contends for:
 
     - story: 1, same reasoning as `plan` below — it builds its own
@@ -179,6 +181,9 @@ def register_handlers(
         backend = backends.get(job.payload.profile.name)
         if backend is None:
             logger.debug("No image backend; {} waits for a later run", job.id)
+            return
+        if may_generate is not None and not may_generate():
+            logger.info("GPU session not running; {} waits", job.id)
             return
         await run_generate_image(job, store, queue, backend, run_id)
 
@@ -368,10 +373,19 @@ async def _execute(
             except Exception:
                 # Telling the user must never stop the work itself.
                 logger.exception("Could not queue the Meta auth notices")
+        backends = build_backends(profiles, require_connection=not serve)
+        comfy_up = bool(backends)
+        gpu_config = gpu_config_from_settings() if serve else None
+        if gpu_config is not None and not gpu.start_generating(
+            store, datetime.now(timezone.utc), comfy_up
+        ):
+            if backends:
+                logger.info("ComfyUI is up but no GPU session is running; images wait")
+            backends = {}
         register_handlers(
             queue,
             store,
-            build_backends(profiles, require_connection=not serve),
+            backends,
             repository=profile_repository,
             use_initial_conditions=use_initial_conditions,
             refresh_model_cache=refresh_model_cache,
@@ -387,11 +401,20 @@ async def _execute(
                 if serve
                 else None
             ),
+            may_generate=(
+                (lambda: gpu.may_generate(store)) if gpu_config is not None else None
+            ),
         )
         await seed_story(queue, profiles, weeks, start_week)
         if serve:
             await enqueue_current_week_schedules(profiles, store, queue, date.today())
         await queue.run()
+        if gpu_config is not None:
+            try:
+                gpu.reconcile(store, datetime.now(timezone.utc), gpu_config, comfy_up)
+            except Exception:
+                # The tick's own notices still go out; the next tick retries.
+                logger.exception("Could not move the GPU session forward")
         try:
             record_run_notices(store, run_id, since)
         except Exception:
@@ -480,6 +503,26 @@ def _queue_tick_failure_notice(db_path: Path, error: Exception) -> None:
         logger.exception("Could not queue the tick failure notice")
 
 
+def gpu_config_from_settings() -> gpu.GpuConfig | None:
+    """The GPU session settings, or None when GPU_SESSION_ENABLED is off.
+    Raises ValueError on an invalid GPU_WINDOW or GPU_WOL_MAC."""
+    if not settings.gpu_session_enabled:
+        return None
+    mac = settings.gpu_wol_mac
+    if mac:
+        gpu.mac_bytes(mac)
+    address = settings.gpu_wol_address
+    return gpu.GpuConfig(
+        window=gpu.GpuWindow.parse(settings.gpu_window),
+        deadline_margin=timedelta(hours=settings.gpu_deadline_margin_hours),
+        postpone=timedelta(minutes=settings.gpu_postpone_minutes),
+        host_seen_within=timedelta(minutes=settings.gpu_host_seen_minutes),
+        wake_timeout=timedelta(minutes=settings.gpu_wake_timeout_minutes),
+        failed_image_retry=timedelta(hours=settings.gpu_failed_image_retry_hours),
+        wake=(lambda: gpu.send_magic_packet(mac, address)) if mac else None,
+    )
+
+
 def telegram_bot_from_settings(db_path: Path) -> TelegramBot | None:
     """The Telegram bot of `jobs serve`, or None when TELEGRAM_BOT_TOKEN or
     TELEGRAM_CHAT_ID is not set (notices then stay unsent in the jobs DB)."""
@@ -491,12 +534,25 @@ def telegram_bot_from_settings(db_path: Path) -> TelegramBot | None:
             "notices); notices stay in the jobs DB"
         )
         return None
-    return TelegramBot(
+    bot = TelegramBot(
         TelegramBotAPI(token.get_secret_value()),
         chat_id,
         db_path,
         poll_seconds=settings.telegram_poll_seconds,
     )
+    if settings.gpu_session_enabled:
+        postpone = timedelta(minutes=settings.gpu_postpone_minutes)
+        bot.add_button_handler(
+            gpu.CALLBACK_PREFIX,
+            lambda store, data: gpu.button(store, data, postpone),
+        )
+        bot.add_command(
+            "/pausa", gpu.command("pause", postpone), "pause the GPU session"
+        )
+        bot.add_command(
+            "/reanudar", gpu.command("resume", postpone), "resume the GPU session"
+        )
+    return bot
 
 
 def stall_handler(db_path: Path) -> Callable[[timedelta], None]:
@@ -796,7 +852,9 @@ def serve() -> None:
     process so the container restarts it. SIGTERM/Ctrl+C stop it once the
     jobs in progress finish. With TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID
     set, it sends failures, publications and restarts to that chat and
-    answers /estado there.
+    answers /estado there. With GPU_SESSION_ENABLED it generates images only
+    inside a GPU session it opens, waking the GPU machine or asking first,
+    and /pausa and /reanudar pause and resume it.
     """
     profiles = resolve_profiles([], None)
     if not profiles:
@@ -807,6 +865,11 @@ def serve() -> None:
     # An unusable jobs DB is the one error no tick can recover from: fail at
     # startup so the container restart policy and its logs show it.
     JobStore(db_path).close()
+    try:
+        gpu_config_from_settings()
+    except ValueError as e:
+        logger.error("Invalid GPU session settings: {}", e)
+        raise typer.Exit(1) from e
     asyncio.run(_serve(profiles))
 
 

@@ -121,6 +121,51 @@ class Settings(BaseSettings):
     story_approval_lead_weeks: int = Field(
         default=2, ge=0, validation_alias="STORY_APPROVAL_LEAD_WEEKS"
     )
+    # `jobs serve` borrows the GPU machine in sessions (`jobs/gpu.py`): it
+    # wakes the machine or asks before using it, and its agent script stops
+    # ComfyUI (and powers it off if the pipeline woke it) once the images
+    # are done. Off: images are generated whenever ComfyUI answers.
+    gpu_session_enabled: bool = Field(
+        default=False, validation_alias="GPU_SESSION_ENABLED"
+    )
+    # When a session may start without a deadline forcing it, in local time:
+    # `[days] HH:MM-HH:MM ...`, parts separated by `;` (see `GpuWindow`).
+    # The default leaves out 02:00-07:00, when the machine cannot boot
+    # unattended because the server its disk unlock depends on is off.
+    gpu_window: str = Field(
+        default="00:00-02:00 07:00-24:00", validation_alias="GPU_WINDOW"
+    )
+    # A session's deadline: Monday 00:00 of the earliest week missing images,
+    # minus this many hours.
+    gpu_deadline_margin_hours: int = Field(
+        default=12, ge=0, validation_alias="GPU_DEADLINE_MARGIN_HOURS"
+    )
+    # How long the Postpone button delays a session before asking again.
+    gpu_postpone_minutes: int = Field(
+        default=120, ge=1, validation_alias="GPU_POSTPONE_MINUTES"
+    )
+    # MAC address of the GPU machine, to wake it with Wake-on-LAN; unset,
+    # a machine that is off is only notified. The packet goes to
+    # GPU_WOL_ADDRESS, which must reach the machine's LAN.
+    gpu_wol_mac: str | None = Field(default=None, validation_alias="GPU_WOL_MAC")
+    gpu_wol_address: str = Field(
+        default="255.255.255.255", validation_alias="GPU_WOL_ADDRESS"
+    )
+    # The machine counts as on while its agent script checked in this recently.
+    gpu_host_seen_minutes: int = Field(
+        default=5, ge=1, validation_alias="GPU_HOST_SEEN_MINUTES"
+    )
+    # A woken machine whose ComfyUI is still down after this is notified, and
+    # woken again (inside the window) while its agent has not checked in.
+    gpu_wake_timeout_minutes: int = Field(
+        default=20, ge=1, validation_alias="GPU_WAKE_TIMEOUT_MINUTES"
+    )
+    # An image that failed this recently neither keeps a GPU session open nor
+    # opens a new one on its own, so one image that keeps failing cannot wake
+    # the machine every tick.
+    gpu_failed_image_retry_hours: int = Field(
+        default=6, ge=1, validation_alias="GPU_FAILED_IMAGE_RETRY_HOURS"
+    )
     # `jobs serve`: minutes between two Google Drive pulls (it also pulls at
     # startup), so a hand edit made on Drive reaches the service within this
     # time. It pushes only after a tick that changed a synced file.

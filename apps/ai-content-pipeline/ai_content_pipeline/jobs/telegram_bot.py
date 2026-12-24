@@ -67,6 +67,17 @@ class BotAPI(Protocol):
 
 
 Command = Callable[[JobStore], str]
+# Answers one button's `callback_data`, or returns None when it is not its
+# kind of button.
+ButtonHandler = Callable[[JobStore, str], str | None]
+
+
+def _approval_button(store: JobStore, data: str) -> str | None:
+    parsed = approvals.parse_callback(data)
+    if parsed is None:
+        return None
+    approval_id, approve = parsed
+    return approvals.decide(store, approval_id, approve, by="telegram").message
 
 
 def with_answer(text: str, answer: str, limit: int) -> str:
@@ -105,9 +116,21 @@ class TelegramBot:
             "/estado": lambda store: notices.status_text(store, self._today()),
             "/pendiente": approvals.pending_text,
         }
+        self._help = HELP_TEXT
+        self._buttons: dict[str, ButtonHandler] = {
+            approvals.CALLBACK_PREFIX: _approval_button
+        }
 
-    def add_command(self, name: str, handler: Command) -> None:
+    def add_command(
+        self, name: str, handler: Command, description: str | None = None
+    ) -> None:
         self._commands[name] = handler
+        if description is not None:
+            self._help += f"\n{name} - {description}"
+
+    def add_button_handler(self, prefix: str, handler: ButtonHandler) -> None:
+        """Answers the buttons whose `callback_data` starts with `prefix:`."""
+        self._buttons[prefix] = handler
 
     def send_pending(self) -> None:
         """Sends the queued notices, oldest first, stopping at the first one
@@ -173,7 +196,7 @@ class TelegramBot:
         command = text.split()[0].split("@")[0].lower() if text else ""
         handler = self._commands.get(command)
         try:
-            reply = handler(store) if handler is not None else HELP_TEXT
+            reply = handler(store) if handler is not None else self._help
         except Exception as e:
             logger.exception("Telegram command {} failed", command)
             reply = f"{command} failed: {type(e).__name__}"
@@ -181,21 +204,21 @@ class TelegramBot:
 
     def _handle_button(self, store: JobStore, callback: dict[str, Any]) -> None:
         """
-        An approval button tap. The answer is recorded first, so it stands
-        even when Telegram then refuses to edit the message (it already
-        shows the outcome: a tap delivered twice) or fails to confirm the
-        tap; a second tap on the same approval changes nothing and says so.
+        A button tap (an approval, a GPU session). The answer is recorded
+        first, so it stands even when Telegram then refuses to edit the
+        message (it already shows the outcome: a tap delivered twice) or
+        fails to confirm the tap; a second tap on the same button changes
+        nothing and says so.
         """
         message = callback.get("message") or {}
         chat_id = (message.get("chat") or {}).get("id")
         if chat_id != self._chat_id:
             logger.warning("Ignoring a Telegram button from chat {}", chat_id)
             return
-        parsed = approvals.parse_callback(str(callback.get("data") or ""))
-        reply = ""
-        if parsed is not None:
-            approval_id, approve = parsed
-            reply = approvals.decide(store, approval_id, approve, by="telegram").message
+        data = str(callback.get("data") or "")
+        handler = self._buttons.get(data.split(":", 1)[0])
+        reply = (handler(store, data) if handler is not None else None) or ""
+        if reply:
             text = with_answer(
                 str(message.get("text") or ""), reply, notices.MAX_MESSAGE_CHARS
             )

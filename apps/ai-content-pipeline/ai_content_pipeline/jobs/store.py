@@ -709,6 +709,108 @@ class JobStore:
         ).fetchone()
         return row[0] if row else None
 
+    # ---------------- GPU sessions ----------------
+
+    def open_gpu_session(self) -> dict[str, Any] | None:
+        """The session that is not `done` yet, if any (there is at most one)."""
+        return _gpu_session_row(
+            self._conn.execute(
+                f"SELECT {_GPU_SESSION_COLUMNS} FROM gpu_sessions "
+                "WHERE state != 'done' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        )
+
+    def last_finished_gpu_session(self) -> dict[str, Any] | None:
+        return _gpu_session_row(
+            self._conn.execute(
+                f"SELECT {_GPU_SESSION_COLUMNS} FROM gpu_sessions "
+                "WHERE state = 'done' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        )
+
+    def gpu_session(self, session_id: int) -> dict[str, Any] | None:
+        return _gpu_session_row(
+            self._conn.execute(
+                f"SELECT {_GPU_SESSION_COLUMNS} FROM gpu_sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+        )
+
+    def create_gpu_session(self, deadline: str, now: str | None = None) -> int:
+        """Opens a `requested` session; refuses while another one is open."""
+        if self.open_gpu_session() is not None:
+            raise RuntimeError("A GPU session is already open")
+        now = now or _now()
+        cursor = self._conn.execute(
+            "INSERT INTO gpu_sessions (state, created_at, updated_at, deadline) "
+            "VALUES ('requested', ?, ?, ?)",
+            (now, now, deadline),
+        )
+        self._conn.commit()
+        return int(cursor.lastrowid or 0)
+
+    def update_gpu_session(
+        self,
+        session_id: int,
+        now: str | None = None,
+        expected_state: str | None = None,
+        **fields: Any,
+    ) -> bool:
+        """Sets `fields` on a session. With `expected_state`, only while the
+        session is still in that state, so a decision another connection
+        (the Telegram bot thread) made meanwhile is never overwritten.
+        Returns whether the row changed."""
+        unknown = set(fields) - _GPU_SESSION_FIELDS
+        if unknown:
+            raise ValueError(f"Unknown GPU session fields: {sorted(unknown)}")
+        fields["updated_at"] = now or _now()
+        assignments = ", ".join(f"{name} = ?" for name in fields)
+        query = f"UPDATE gpu_sessions SET {assignments} WHERE id = ?"
+        params: list[Any] = [*fields.values(), session_id]
+        if expected_state is not None:
+            query += " AND state = ?"
+            params.append(str(expected_state))
+        cursor = self._conn.execute(query, params)
+        self._conn.commit()
+        return cursor.rowcount > 0
+
+    def record_heartbeat(self, name: str, now: str | None = None) -> None:
+        self._conn.execute(
+            "INSERT INTO heartbeats (name, seen_at) VALUES (?, ?) "
+            "ON CONFLICT (name) DO UPDATE SET seen_at = excluded.seen_at",
+            (name, now or _now()),
+        )
+        self._conn.commit()
+
+    def heartbeat(self, name: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT seen_at FROM heartbeats WHERE name = ?", (name,)
+        ).fetchone()
+        return row[0] if row else None
+
+    def images_waiting_for_gpu(self, failed_since: str | None = None) -> list[str]:
+        """Ids of the `generate_image` jobs still pending or running, leaving
+        out those that failed at or after `failed_since`: an image that keeps
+        failing must not call for a new GPU session on its own."""
+        return [
+            row[0]
+            for row in self._conn.execute(
+                "SELECT j.id FROM jobs j WHERE j.type = 'generate_image' "
+                "AND j.status IN ('pending', 'running') AND NOT EXISTS ("
+                "SELECT 1 FROM job_events e WHERE e.job_id = j.id "
+                "AND e.kind = 'image_failed' AND e.created_at >= ?) ORDER BY j.id",
+                # Nothing compares greater than "9999": none is left out.
+                (failed_since or "9999",),
+            )
+        ]
+
+    def count_events_since(self, kind: str, since: str) -> int:
+        row = self._conn.execute(
+            "SELECT count(*) FROM job_events WHERE kind = ? AND created_at >= ?",
+            (kind, since),
+        ).fetchone()
+        return int(row[0])
+
     def list_runs(self, limit: int = 10) -> list[dict[str, Any]]:
         """Most recent runs first, each with its failure-event count."""
         rows = self._conn.execute(
@@ -757,6 +859,19 @@ class JobStore:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+_GPU_SESSION_COLUMNS = (
+    "id, state, created_at, updated_at, deadline, postponed_until, asked_at, "
+    "woken_at, last_wake_at, started_at, finished_at"
+)
+_GPU_SESSION_FIELDS = frozenset(_GPU_SESSION_COLUMNS.split(", ")) - {"id", "created_at"}
+
+
+def _gpu_session_row(row: tuple[Any, ...] | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    return dict(zip(_GPU_SESSION_COLUMNS.split(", "), row))
 
 
 def _approval_row(row: tuple[Any, ...] | None) -> dict[str, Any] | None:

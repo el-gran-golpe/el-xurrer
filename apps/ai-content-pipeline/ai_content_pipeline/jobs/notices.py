@@ -12,7 +12,7 @@ from collections.abc import Collection, Iterable
 from datetime import date, timedelta
 from typing import Any
 
-from ai_content_pipeline.jobs import approvals, report
+from ai_content_pipeline.jobs import approvals, gpu, report
 from ai_content_pipeline.jobs.store import JobStatus, JobStore
 from ai_content_pipeline.jobs.tasks import parse_job_id
 
@@ -179,6 +179,10 @@ def status_text(store: JobStore, today: date) -> str:
                 f"images {row.images_done}/{row.images_total}, "
                 f"schedule {row.schedule_status}"
             )
+    gpu_line = gpu.status_line(store)
+    if gpu_line is not None:
+        lines.append("")
+        lines.append(gpu_line)
     if store.pending_approvals():
         lines.append("")
         lines.append(approvals.pending_text(store))

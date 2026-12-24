@@ -801,3 +801,166 @@ async def test_a_story_whose_arc_failed_ahead_is_not_retried_yet(monkeypatch):
 
     assert called == ["plan:haru:meta:2026-12-21"]
     store.close()
+
+
+# ---------------- GPU sessions ----------------
+
+
+def _wire_gpu_dag(monkeypatch, comfy_up: bool) -> dict:
+    seen = _wire_dag(monkeypatch)
+    backend = object()
+
+    def fake_build_backends(profiles, *, require_connection=True):
+        return {"haru": backend} if comfy_up else {}
+
+    def fake_register(queue, store, backends, **kwargs):
+        seen["backends"] = backends
+        seen["may_generate"] = kwargs["may_generate"]
+        seen["may_generate_now"] = (
+            kwargs["may_generate"]() if kwargs["may_generate"] else None
+        )
+
+    monkeypatch.setattr(jobs_cli, "build_backends", fake_build_backends)
+    monkeypatch.setattr(jobs_cli, "register_handlers", fake_register)
+    seen["backend"] = backend
+    return seen
+
+
+@pytest.mark.asyncio
+async def test_without_gpu_sessions_images_are_generated_whenever_comfyui_answers(
+    monkeypatch,
+):
+    seen = _wire_gpu_dag(monkeypatch, comfy_up=True)
+
+    await jobs_cli._execute([_profile()], True, False, False, 1, serve=True)
+
+    assert seen["backends"] == {"haru": seen["backend"]}
+    assert seen["may_generate"] is None
+
+
+@pytest.mark.asyncio
+async def test_with_gpu_sessions_comfyui_alone_does_not_let_images_through(
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "gpu_session_enabled", True)
+    seen = _wire_gpu_dag(monkeypatch, comfy_up=True)
+
+    await jobs_cli._execute([_profile()], True, False, False, 1, serve=True)
+
+    assert seen["backends"] == {}
+    assert seen["may_generate_now"] is False
+
+
+@pytest.mark.asyncio
+async def test_an_approved_gpu_session_runs_once_comfyui_answers(monkeypatch):
+    monkeypatch.setattr(settings, "gpu_session_enabled", True)
+    store = JobStore(_db())
+    session_id = store.create_gpu_session("2099-01-01T00:00:00+00:00")
+    store.update_gpu_session(session_id, state="approved")
+    store.close()
+    seen = _wire_gpu_dag(monkeypatch, comfy_up=True)
+
+    await jobs_cli._execute([_profile()], True, False, False, 1, serve=True)
+
+    assert seen["backends"] == {"haru": seen["backend"]}
+    assert seen["may_generate_now"] is True
+    store = JobStore(_db())
+    # No image waited, so the end of the tick closed it.
+    assert store.gpu_session(session_id)["state"] == "done"
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_a_tick_that_leaves_images_waiting_requests_a_gpu_session(
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "gpu_session_enabled", True)
+    monkeypatch.setattr(settings, "gpu_window", "")
+    monkeypatch.setattr(settings, "gpu_wol_mac", None)
+    store = JobStore(_db())
+    store.create(
+        "generate_image:haru:meta:2099-01-05/day_1/a_0.jpeg",
+        JobType.GENERATE_IMAGE,
+        "haru",
+        Platform.META,
+        "h",
+    )
+    store.close()
+    _wire_gpu_dag(monkeypatch, comfy_up=False)
+
+    await jobs_cli._execute([_profile()], True, False, False, 1, serve=True)
+
+    store = JobStore(_db())
+    session = store.open_gpu_session()
+    texts = [n["text"] for n in store.unsent_notices()]
+    store.close()
+    assert session is not None and session["state"] == "requested"
+    assert any("the PC is off" in text for text in texts)
+
+
+@pytest.mark.asyncio
+async def test_a_failing_gpu_session_step_still_queues_the_tick_notices(
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "gpu_session_enabled", True)
+    _wire_gpu_dag(monkeypatch, comfy_up=False)
+    recorded = []
+    monkeypatch.setattr(
+        jobs_cli,
+        "record_run_notices",
+        lambda store, run_id, since: recorded.append(run_id),
+    )
+
+    def broken_reconcile(*args):
+        raise OSError("Network is unreachable")
+
+    monkeypatch.setattr(jobs_cli.gpu, "reconcile", broken_reconcile)
+
+    run_id, _ = await jobs_cli._execute([_profile()], True, False, False, 1, serve=True)
+
+    assert recorded == [run_id]
+
+
+def test_gpu_settings_are_read_only_when_sessions_are_on(monkeypatch):
+    assert jobs_cli.gpu_config_from_settings() is None
+
+    monkeypatch.setattr(settings, "gpu_session_enabled", True)
+    monkeypatch.setattr(settings, "gpu_wol_mac", "aa:bb:cc:dd:ee:ff")
+    monkeypatch.setattr(settings, "gpu_wol_address", "192.168.1.255")
+    sent = []
+    monkeypatch.setattr(
+        jobs_cli.gpu,
+        "send_magic_packet",
+        lambda mac, address: sent.append((mac, address)),
+    )
+    config = jobs_cli.gpu_config_from_settings()
+    assert config is not None and config.wake is not None
+    config.wake()
+    assert sent == [("aa:bb:cc:dd:ee:ff", "192.168.1.255")]
+
+    assert config.failed_image_retry == timedelta(hours=6)
+
+    monkeypatch.setattr(settings, "gpu_wol_mac", "aa:bb:cc")
+    with pytest.raises(ValueError, match="GPU_WOL_MAC is not a MAC address"):
+        jobs_cli.gpu_config_from_settings()
+
+    monkeypatch.setattr(settings, "gpu_wol_mac", None)
+    monkeypatch.setattr(settings, "gpu_window", "25:00-26:00")
+    with pytest.raises(ValueError, match="GPU window"):
+        jobs_cli.gpu_config_from_settings()
+
+
+def test_with_gpu_sessions_the_bot_answers_their_buttons_and_commands(monkeypatch):
+    monkeypatch.setattr(settings, "telegram_bot_token", SecretStr("1:abc"))
+    monkeypatch.setattr(settings, "telegram_chat_id", 42)
+    bot = jobs_cli.telegram_bot_from_settings(_db())
+    assert bot is not None
+    assert "/pausa" not in bot._commands and "gpu" not in bot._buttons
+
+    monkeypatch.setattr(settings, "gpu_session_enabled", True)
+    bot = jobs_cli.telegram_bot_from_settings(_db())
+
+    assert bot is not None
+    assert {"/pausa", "/reanudar"} <= set(bot._commands)
+    assert "gpu" in bot._buttons
+    assert "/pausa - pause the GPU session" in bot._help
