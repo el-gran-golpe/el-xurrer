@@ -612,3 +612,88 @@ def test_a_replan_that_drops_an_image_open_to_a_veto_withdraws_it(tmp_path):
     assert store.approval(veto)["status"] == "replaced"
     assert [n["message_id"] for n in store.notices_to_delete()] == [11]
     assert store.open_vetoes() == []
+
+
+def test_a_plan_veto_fits_one_message_and_says_until_when(tmp_path):
+    store = _store()
+    plan = WeekPlan.from_planning_dict(
+        {
+            "2027-03-08": [
+                {"day": d, "posts": [{"title": "Run", "caption": "x" * 900}]}
+                for d in range(1, 8)
+            ]
+        }
+    )
+    veto = approvals.request_plan_veto(
+        store, "haru", Platform.META, plan, approvals.veto_deadline("2027-03-08")
+    )
+
+    (notice,) = store.unsent_notices()
+    assert notice["text"].startswith(
+        f"The meta plan for haru, week 2027-03-08 (#{veto}), goes ahead on its own"
+    )
+    assert notice["text"].endswith(
+        "Veto it to get a new plan (its images then wait for your approval), or "
+        "tap OK to keep it."
+    )
+    assert len(notice["text"]) <= 4096
+    assert approvals.is_approved(store, approvals.PLAN, "haru", "meta 2027-03-08")
+
+
+def test_a_days_veto_says_until_when_and_how_to_answer(tmp_path):
+    store = _store()
+    days = make_chapter("2027-03-08", weeks=1).days
+    veto = approvals.request_chapter_week_veto(
+        store, "haru", "2027-03-08", days, approvals.veto_deadline("2027-03-08")
+    )
+
+    (notice,) = store.unsent_notices()
+    assert notice["text"].startswith(
+        f"Chapter days for haru, week 2027-03-08 (#{veto}), go ahead on their own"
+    )
+    assert notice["text"].endswith(
+        "Veto them to get new days (their week's plans then wait for your "
+        "approval), or tap OK to keep them."
+    )
+    assert approvals.is_approved(store, approvals.CHAPTER_WEEK, "haru", "2027-03-08")
+
+
+def test_each_kind_of_veto_says_what_the_next_run_does(tmp_path):
+    store = _store()
+    deadline = approvals.veto_deadline("2027-03-08")
+    days = approvals.request_chapter_week_veto(
+        store, "haru", "2027-03-08", make_chapter("2027-03-08", weeks=1).days, deadline
+    )
+    plan = approvals.request_plan_veto(
+        store,
+        "haru",
+        Platform.META,
+        _plan().model_copy(update={"week": "2027-03-08"}),
+        deadline,
+    )
+    image = approvals.request_image_veto(
+        store,
+        "haru",
+        Platform.META,
+        "2027-03-08",
+        tmp_path / "day_1" / "pic.jpeg",
+        "A run",
+        deadline,
+    )
+
+    messages = [
+        approvals.decide(store, approval_id, approve=False, by="cli").message
+        for approval_id in (days, plan, image)
+    ]
+    kept = approvals.decide(store, image, approve=True, by="cli")
+
+    assert messages[0].endswith(
+        "vetoed: the next run writes new days and asks for your approval."
+    )
+    assert messages[1].endswith(
+        "vetoed: the next run plans it again and asks for your approval."
+    )
+    assert messages[2].endswith(
+        "vetoed: the next run generates a new one and asks for your approval."
+    )
+    assert not kept.changed

@@ -27,14 +27,15 @@ image itself, and the image's day is not published until it is approved. A
 rejected image is generated again and asked about again; its photo leaves
 the chat as soon as it is rejected, or once its day is published.
 
-Every other generated image (a Meta one the reviewer passed, any Fanvue one)
-is open to a veto while `VETO_ENABLED`: it is sent the same way but goes
-ahead on its own, and a human can still veto it until its week's deadline
-(`veto_deadline`). A vetoed image is handled like a rejected one: generated
-again, and the new one holds its day until approved. A veto holds nothing,
-so it is not among the requests that wait (`JobStore.pending_approvals`),
-and once Fanvue has a week, which it gets whole, the vetoes of its images
-are closed.
+Every other generated image (a Meta one the reviewer passed, any Fanvue
+one), week of chapter days and plan is open to a veto while `VETO_ENABLED`:
+it is sent the same way but goes ahead on its own, and a human can still
+veto it until its week's deadline (`veto_deadline`). A veto is handled like
+a rejection: what it is about is generated again, and the new one holds
+what depends on it until approved. A veto holds nothing, so it is not among
+the requests that wait (`JobStore.pending_approvals`), and once Fanvue has
+a week, which it gets whole, the vetoes of its images, its plan and the
+days it was planned from are closed.
 """
 
 from collections.abc import Callable, Collection, Iterable, Iterator
@@ -76,6 +77,12 @@ _UNLOCKS = {
     PLAN: "its images (its posts then go out on schedule)",
     IMAGE: "nothing more: its day's post goes out on schedule",
 }
+# What the next run does after a veto.
+_REPLACES = {
+    CHAPTER_WEEK: "writes new days",
+    PLAN: "plans it again",
+    IMAGE: "generates a new one",
+}
 # Kinds held only when the AI reviewer flagged them, whatever
 # `STORY_APPROVAL_REQUIRED` says.
 _REVIEWED_KINDS = frozenset({CHAPTER_WEEK, PLAN, IMAGE})
@@ -110,10 +117,20 @@ _HINTS = {
         "Approve it to publish its day as planned, or reject it to get a new image."
     ),
 }
-_VETO_HINT = (
-    "Veto it to get a new image (its day then waits for your approval), or "
-    "tap OK to keep it."
-)
+_VETO_HINTS = {
+    CHAPTER_WEEK: (
+        "Veto them to get new days (their week's plans then wait for your "
+        "approval), or tap OK to keep them."
+    ),
+    PLAN: (
+        "Veto it to get a new plan (its images then wait for your approval), "
+        "or tap OK to keep it."
+    ),
+    IMAGE: (
+        "Veto it to get a new image (its day then waits for your approval), "
+        "or tap OK to keep it."
+    ),
+}
 # An image request is a photo caption, which Telegram cuts at 1024.
 _CAPTION_CHARS = 1024
 
@@ -199,10 +216,10 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-def _fit(body: list[str], kind: str) -> str:
-    """`body` and the answer hint for `kind`, with the body cut so the whole
-    message fits in one Telegram message."""
-    hint = _HINTS.get(kind) or _ANSWER_HINT.format(unlocks=_UNLOCKS[kind])
+def _fit(body: list[str], kind: str, hint: str | None = None) -> str:
+    """`body` and the answer hint (by default, `kind`'s), with the body cut
+    so the whole message fits in one Telegram message."""
+    hint = hint or _HINTS.get(kind) or _ANSWER_HINT.format(unlocks=_UNLOCKS[kind])
     text = "\n".join(body)
     room = _MAX_CHARS - len(hint) - 2
     if len(text) > room:
@@ -297,8 +314,31 @@ def chapter_week_approval_text(
         _reviewed_intro(
             f"Chapter days for {profile}, week {week},", approval_id, reason
         )
-        + [f"{day.date}: {_clip(day.situation, _WEEK_CHARS)}" for day in days],
+        + _day_lines(days),
         CHAPTER_WEEK,
+    )
+
+
+def _day_lines(days: list[ChapterDay]) -> list[str]:
+    return [f"{day.date}: {_clip(day.situation, _WEEK_CHARS)}" for day in days]
+
+
+def chapter_week_veto_text(
+    profile: str,
+    week: str,
+    days: list[ChapterDay],
+    deadline: datetime,
+    approval_id: int,
+) -> str:
+    return _fit(
+        [
+            f"Chapter days for {profile}, week {week} (#{approval_id}), go ahead "
+            f"on their own unless you veto them before {_local(deadline)}:",
+            "",
+        ]
+        + _day_lines(days),
+        CHAPTER_WEEK,
+        _VETO_HINTS[CHAPTER_WEEK],
     )
 
 
@@ -314,13 +354,36 @@ def plan_approval_text(
         approval_id,
         reason,
     )
-    for day in plan.days:
-        for post in day.posts:
-            lines.append(
-                f"Day {day.day}: {_clip(post.title, _FIELD_CHARS)}: "
-                f"{_clip(post.caption, _WEEK_CHARS)}"
-            )
-    return _fit(lines, PLAN)
+    return _fit(lines + _post_lines(plan), PLAN)
+
+
+def _post_lines(plan: WeekPlan) -> list[str]:
+    return [
+        f"Day {day.day}: {_clip(post.title, _FIELD_CHARS)}: "
+        f"{_clip(post.caption, _WEEK_CHARS)}"
+        for day in plan.days
+        for post in day.posts
+    ]
+
+
+def plan_veto_text(
+    profile: str,
+    platform: Platform,
+    plan: WeekPlan,
+    deadline: datetime,
+    approval_id: int,
+) -> str:
+    return _fit(
+        [
+            f"The {platform.value} plan for {profile}, week {plan.week} "
+            f"(#{approval_id}), goes ahead on its own unless you veto it before "
+            f"{_local(deadline)}:",
+            "",
+        ]
+        + _post_lines(plan),
+        PLAN,
+        _VETO_HINTS[PLAN],
+    )
 
 
 def _week_subjects(platform: Platform, week: str) -> str:
@@ -382,7 +445,7 @@ def image_veto_text(
         f"{image.parent.name} (#{approval_id}). It goes ahead on its own "
         f"unless you veto it before {_local(deadline)}.",
         description,
-        _VETO_HINT,
+        _VETO_HINTS[IMAGE],
     )
 
 
@@ -563,6 +626,48 @@ def request_plan_approval(
     )
 
 
+def request_chapter_week_veto(
+    store: JobStore,
+    profile: str,
+    week: str,
+    days: list[ChapterDay],
+    deadline: datetime,
+) -> int:
+    """Sends a week of chapter days nobody has to approve, which go ahead on
+    their own unless a human vetoes them before `deadline`."""
+    return _request(
+        store,
+        CHAPTER_WEEK,
+        profile,
+        week,
+        lambda approval_id: chapter_week_veto_text(
+            profile, week, days, deadline, approval_id
+        ),
+        veto_until=deadline,
+    )
+
+
+def request_plan_veto(
+    store: JobStore,
+    profile: str,
+    platform: Platform,
+    plan: WeekPlan,
+    deadline: datetime,
+) -> int:
+    """Sends a plan nobody has to approve, which goes ahead on its own
+    unless a human vetoes it before `deadline`."""
+    return _request(
+        store,
+        PLAN,
+        profile,
+        plan_subject(platform, plan.week),
+        lambda approval_id: plan_veto_text(
+            profile, platform, plan, deadline, approval_id
+        ),
+        veto_until=deadline,
+    )
+
+
 def request_image_approval(
     store: JobStore,
     profile: str,
@@ -620,9 +725,9 @@ def request_image_veto(
 def close_week_vetoes(
     store: JobStore, profile: str, platform: Platform, week: str
 ) -> list[dict[str, Any]]:
-    """Closes the open vetoes of a week's images before the week goes where
-    a veto can no longer change it; returns them as they were, for
-    `reopen_vetoes`."""
+    """Closes the open vetoes of a week of `platform` (`open_week_vetoes`)
+    before the week goes where a veto can no longer change it; returns them
+    as they were, for `reopen_vetoes`."""
     closed = open_week_vetoes(store, profile, platform, week)
     for row in closed:
         store.close_veto(row["id"])
@@ -634,25 +739,40 @@ def reopen_vetoes(
     store: JobStore, closed: Iterable[dict[str, Any]], published_days: Collection[str]
 ) -> None:
     """Gives back their deadline to the vetoes `close_week_vetoes` closed
-    whose image's day did not reach the platform after all (its upload
-    failed): that day can still be changed."""
+    that the platform did not get after all (its upload failed): an image's
+    while its day was not published, the plan's and the days' while none
+    of the week was."""
     for row in closed:
-        if row["subject"].split("/")[-2] not in published_days:
+        day = row["subject"].split("/")[-2] if row["kind"] == IMAGE else None
+        if (day is None and not published_days) or (
+            day is not None and day not in published_days
+        ):
             store.reopen_veto(row["id"], row["veto_until"])
-            logger.info("Veto #{} reopened: its day was not scheduled", row["id"])
+            logger.info(
+                "Veto #{} ({}) reopened: the upload failed before it went out",
+                row["id"],
+                _LABELS.get(row["kind"], row["kind"]),
+            )
 
 
 def open_week_vetoes(
     store: JobStore, profile: str, platform: Platform, week: str
 ) -> list[dict[str, Any]]:
-    """The vetoes of a week's images whose deadline is still ahead."""
+    """The vetoes still open about a week of `platform`: its images, its
+    plan, and the chapter days it was planned from."""
     prefix = _week_subjects(platform, week)
+
+    def about_week(row: dict[str, Any]) -> bool:
+        if row["kind"] == IMAGE:
+            return bool(row["subject"].startswith(prefix))
+        if row["kind"] == PLAN:
+            return bool(row["subject"] == plan_subject(platform, week))
+        return bool(row["kind"] == CHAPTER_WEEK and row["subject"] == week)
+
     return [
         row
         for row in store.open_vetoes()
-        if row["kind"] == IMAGE
-        and row["profile"] == profile
-        and row["subject"].startswith(prefix)
+        if row["profile"] == profile and about_week(row)
     ]
 
 
@@ -827,7 +947,7 @@ def decide(store: JobStore, approval_id: int, approve: bool, by: str) -> Decisio
     if veto:
         return Decision(
             True,
-            f"{label} vetoed: the next run generates a new one and asks for "
+            f"{label} vetoed: the next run {_REPLACES[row['kind']]} and asks for "
             "your approval.",
         )
     if approve:
