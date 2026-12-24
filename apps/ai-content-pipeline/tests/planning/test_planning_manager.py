@@ -656,3 +656,122 @@ def test_plan_raises_a_planning_failed_error_carrying_every_attempts_error(
     )
     # Still a plain ValueError to any caller that only checks that.
     assert isinstance(excinfo.value, ValueError)
+
+
+# ---------------- AI review ----------------
+
+
+class _FakeReviewer:
+    """Stands in for `TextReviewer`: records what it is asked and returns
+    scripted verdicts."""
+
+    calls: list = []
+    verdicts: list = []
+
+    def __init__(self, router, *, sensitive):
+        self.sensitive = sensitive
+
+    def review(self, context, candidate, checks):
+        _FakeReviewer.calls.append((context, json.loads(candidate), checks))
+        return _FakeReviewer.verdicts.pop(0)
+
+
+@pytest.fixture
+def reviewer(monkeypatch):
+    from ai_content_pipeline.config import settings
+
+    monkeypatch.setattr(settings, "text_review_enabled", True)
+    monkeypatch.setattr(planning_manager_module, "TextReviewer", _FakeReviewer)
+    _FakeReviewer.calls = []
+    _FakeReviewer.verdicts = []
+    return _FakeReviewer
+
+
+def test_a_meta_plan_is_reviewed_for_its_storyline_and_safe_for_work(
+    profile: Profile, reviewer
+):
+    from ai_content_pipeline.llm.review import ReviewStatus, Verdict
+
+    reviewer.verdicts = [
+        Verdict(ReviewStatus.FAIL, "Day 3's caption is explicit."),
+        Verdict(ReviewStatus.PASS, ""),
+    ]
+
+    outcome = _plan(profile, Platform.META)[0]
+
+    llm = FakeBaseLLM.instances[0]
+    (context, candidate, checks), _ = reviewer.calls
+    assert context == llm.previous_storyline
+    assert candidate["week"] == TARGET_WEEK_KEY
+    assert checks == planning_manager_module._PLAN_CHECKS + [
+        planning_manager_module._PLATFORM_CHECKS[Platform.META]
+    ]
+    assert outcome.attempt == 2
+    assert outcome.invalid_attempts == [
+        "Rejected by the AI reviewer: Day 3's caption is explicit."
+    ]
+    assert outcome.review is None
+    assert llm.retry_feedback == "Day 3's caption is explicit."
+
+
+def test_a_fanvue_plan_has_no_safe_for_work_check(profile: Profile, reviewer):
+    from ai_content_pipeline.llm.review import ReviewStatus, Verdict
+
+    reviewer.verdicts = [Verdict(ReviewStatus.PASS, "")]
+
+    _plan(profile, Platform.FANVUE)
+
+    ((_, _, checks),) = reviewer.calls
+    assert checks == planning_manager_module._PLAN_CHECKS
+
+
+def test_a_doubted_plan_is_saved_with_the_reason_in_its_outcome(
+    profile: Profile, reviewer
+):
+    from ai_content_pipeline.llm.review import ReviewStatus, Verdict
+
+    reviewer.verdicts = [Verdict(ReviewStatus.DOUBT, "Day 5 may be off-story.")]
+
+    outcome = _plan(profile, Platform.FANVUE)[0]
+
+    assert outcome.review == "Day 5 may be off-story."
+    assert (
+        repository_for(profile)
+        .get_week_plan(profile, Platform.FANVUE, TARGET_WEEK_KEY)
+        .week
+        == TARGET_WEEK_KEY
+    )
+
+
+def test_with_the_review_off_no_reviewer_is_asked(profile: Profile, monkeypatch):
+    monkeypatch.setattr(planning_manager_module, "TextReviewer", _FakeReviewer)
+    _FakeReviewer.calls = []
+
+    outcome = _plan(profile, Platform.META)[0]
+
+    assert _FakeReviewer.calls == []
+    assert outcome.review is None
+
+
+def test_before_save_sees_the_plan_first_and_a_failure_saves_nothing(
+    profile: Profile,
+):
+    seen = []
+
+    def refuse(plan, outcome):
+        seen.append((plan.week, outcome.attempt))
+        raise RuntimeError("could not ask")
+
+    with pytest.raises(RuntimeError, match="could not ask"):
+        PlanningManager(
+            template_profiles=[profile],
+            platform_name=Platform.META,
+            use_initial_conditions=True,
+            repository=repository_for(profile),
+            target_week=TARGET_WEEK,
+            before_save=refuse,
+        ).plan()
+
+    assert seen == [(TARGET_WEEK_KEY, 1)]
+    with pytest.raises(FileNotFoundError):
+        repository_for(profile).get_week_plan(profile, Platform.META, TARGET_WEEK_KEY)

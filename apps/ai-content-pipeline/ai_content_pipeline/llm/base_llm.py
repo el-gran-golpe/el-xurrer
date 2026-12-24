@@ -11,6 +11,12 @@ from ai_content_pipeline.llm.utils.utils import prepare_prompts
 from ai_content_pipeline.domain.types import ProfileInput, PromptItem
 
 
+_RETRY_FEEDBACK = (
+    "\n\nA reviewer rejected the previous answer to this request for this "
+    "reason; fix it while keeping every other instruction:\n{feedback}"
+)
+
+
 class BaseLLM:
     def __init__(
         self,
@@ -25,6 +31,9 @@ class BaseLLM:
         self.platform_name = platform_name
         self.model_router = model_router
         self.week_start = week_start
+        # Set by `generate_with_retries` after the AI reviewer rejected an
+        # attempt: appended to the last prompt so the next one fixes it.
+        self.retry_feedback: str | None = None
 
     def generate_dict_from_prompts(self) -> dict:
         prompt_items: list[PromptItem] = prepare_prompts(
@@ -35,10 +44,15 @@ class BaseLLM:
         cache: dict[str, str] = {}
         last_reply: str = ""
 
-        for prompt_item in tqdm(
-            prompt_items, desc="Generating text with AI", total=len(prompt_items)
+        for index, prompt_item in enumerate(
+            tqdm(prompt_items, desc="Generating text with AI", total=len(prompt_items))
         ):
             prompt_item.replace_prompt_placeholders(cache=cache)
+            if self.retry_feedback and index == len(prompt_items) - 1:
+                # After the placeholders: feedback may contain braces.
+                prompt_item.prompt += _RETRY_FEEDBACK.format(
+                    feedback=self.retry_feedback
+                )
 
             assistant_reply = self.model_router.get_response(prompt_item=prompt_item)
             logger.info("Assistant reply: {}", assistant_reply)

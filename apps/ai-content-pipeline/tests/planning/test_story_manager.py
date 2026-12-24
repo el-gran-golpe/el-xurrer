@@ -1068,3 +1068,149 @@ def test_angle_refresh_retries_a_reply_with_the_wrong_days(profile: Profile):
 
     assert result.days[2].angles == angles
     assert len(FakeModelRouter.excluded) == 1
+
+
+# ---------------- AI review ----------------
+
+
+class _FakeReviewer:
+    calls: list = []
+    verdicts: list = []
+
+    def __init__(self, router, *, sensitive):
+        self.sensitive = sensitive
+
+    def review(self, context, candidate, checks):
+        _FakeReviewer.calls.append(
+            (context, json.loads(candidate), checks, self.sensitive)
+        )
+        return _FakeReviewer.verdicts.pop(0)
+
+
+def test_a_week_of_days_is_reviewed_against_its_brief(profile: Profile, monkeypatch):
+    from ai_content_pipeline.config import settings
+    from ai_content_pipeline.llm.review import ReviewStatus, Verdict
+
+    monkeypatch.setattr(settings, "text_review_enabled", True)
+    monkeypatch.setattr(story_manager_module, "TextReviewer", _FakeReviewer)
+    _FakeReviewer.calls = []
+    _FakeReviewer.verdicts = [Verdict(ReviewStatus.DOUBT, "Day 3 skips the conflict.")]
+    arc = _chapter_with_brief(profile)
+    write_week_brief(
+        profile,
+        "2026-10-05",
+        chapter_start_week="2026-10-05",
+        arc_start_week=arc.start_week,
+    )
+    FakeBaseLLM.replies["chapter_week_0"] = [_chapter_week_reply("2026-10-05", 0)]
+
+    chapter, outcome = _manager(profile).write_chapter_week(arc, "2026-10-05")
+
+    ((context, candidate, checks, sensitive),) = _FakeReviewer.calls
+    assert context == FakeBaseLLM.instances[0].previous_storyline
+    assert "This week's brief: Week 2026-10-05" in context
+    assert [day["date"] for day in candidate] == [day.date for day in chapter.days[:7]]
+    assert checks == story_manager_module._CHAPTER_WEEK_CHECKS
+    assert sensitive is True
+    assert outcome is not None
+    assert outcome.reviews == {"2026-10-05": "Day 3 skips the conflict."}
+    assert chapter.has_week("2026-10-05")
+
+
+def test_a_chapter_written_with_its_brief_keeps_the_reviews_of_its_weeks(
+    profile: Profile, monkeypatch
+):
+    from ai_content_pipeline.config import settings
+    from ai_content_pipeline.llm.review import ReviewStatus, Verdict
+
+    monkeypatch.setattr(settings, "text_review_enabled", True)
+    monkeypatch.setattr(story_manager_module, "TextReviewer", _FakeReviewer)
+    _FakeReviewer.calls = []
+    pass_ = Verdict(ReviewStatus.PASS, "")
+    _FakeReviewer.verdicts = [
+        Verdict(ReviewStatus.DOUBT, "Day 2 is flat."),
+        pass_,
+        pass_,
+        pass_,
+    ]
+    arc = write_arc(profile, "2026-10-05", weeks=12)
+    _set_chapter_replies("2026-10-05", weeks=4)
+
+    _, generated, outcome = _manager(profile).ensure_chapter(arc, "2026-10-05")
+
+    assert generated
+    assert outcome is not None
+    assert outcome.reviews == {"2026-10-05": "Day 2 is flat."}
+
+
+def test_rewriting_the_last_written_week_replaces_its_days(profile: Profile):
+    arc = _chapter_with_brief(profile)
+    FakeBaseLLM.replies["chapter_week_0"] = [_chapter_week_reply("2026-10-05", 0)]
+    again = _chapter_week_reply("2026-10-05", 1)
+    for day in again["days"]:
+        day["situation"] = "rewritten " + day["situation"]
+    FakeBaseLLM.replies["chapter_week_1"] = [
+        _chapter_week_reply("2026-10-05", 1),
+        again,
+    ]
+    manager = _manager(profile)
+    manager.write_chapter_week(arc, "2026-10-05")
+    first, _ = manager.write_chapter_week(arc, "2026-10-12")
+    seen = []
+
+    chapter, outcome = manager.write_chapter_week(
+        arc,
+        "2026-10-12",
+        before_save=lambda chapter, outcome: seen.append(chapter.written_weeks),
+        rewrite=True,
+    )
+
+    assert outcome is not None
+    assert seen == [2]
+    assert chapter.days[:7] == first.days[:7]
+    assert chapter.written_weeks == 2
+    assert [day.situation for day in chapter.days[7:]] == [
+        f"rewritten situation {i}" for i in range(7, 14)
+    ]
+    saved = repository_for(profile).get_chapter_covering(profile, "2026-10-12")
+    assert saved is not None and saved.days == chapter.days
+
+
+def test_rewriting_a_week_drops_the_weeks_written_after_it(profile: Profile):
+    """The later weeks continued the days being replaced, so they go too;
+    the story step writes them again when their turn comes."""
+    arc = _chapter_with_brief(profile)
+    again = _chapter_week_reply("2026-10-05", 0)
+    for day in again["days"]:
+        day["situation"] = "rewritten " + day["situation"]
+    FakeBaseLLM.replies["chapter_week_0"] = [
+        _chapter_week_reply("2026-10-05", 0),
+        again,
+    ]
+    FakeBaseLLM.replies["chapter_week_1"] = [_chapter_week_reply("2026-10-05", 1)]
+    manager = _manager(profile)
+    manager.write_chapter_week(arc, "2026-10-05")
+    manager.write_chapter_week(arc, "2026-10-12")
+
+    chapter, outcome = manager.write_chapter_week(arc, "2026-10-05", rewrite=True)
+
+    assert outcome is not None
+    assert chapter.written_weeks == 1
+    assert [day.situation for day in chapter.days] == [
+        f"rewritten situation {i}" for i in range(7)
+    ]
+    saved = repository_for(profile).get_chapter_covering(profile, "2026-10-12")
+    assert saved is not None and not saved.has_week("2026-10-12")
+
+
+def test_a_failing_before_save_leaves_the_chapter_unwritten(profile: Profile):
+    arc = _chapter_with_brief(profile)
+    FakeBaseLLM.replies["chapter_week_0"] = [_chapter_week_reply("2026-10-05", 0)]
+
+    def refuse(chapter, outcome):
+        raise RuntimeError("could not ask")
+
+    with pytest.raises(RuntimeError, match="could not ask"):
+        _manager(profile).write_chapter_week(arc, "2026-10-05", before_save=refuse)
+
+    assert repository_for(profile).get_chapter_covering(profile, "2026-10-05") is None

@@ -52,11 +52,13 @@ from ai_content_pipeline.domain.story import (
 from ai_content_pipeline.domain.types import Platform, Profile
 from ai_content_pipeline.llm.api_keys import api_keys
 from ai_content_pipeline.llm.base_llm import BaseLLM
+from ai_content_pipeline.config import settings
 from ai_content_pipeline.llm.retry import (
     GenerationFailedError,
     RetryOutcome,
     generate_with_retries,
 )
+from ai_content_pipeline.llm.review import TextReviewer, Verdict, to_json
 from ai_content_pipeline.llm.routing.model_router import ModelRouter
 from ai_content_pipeline.domain.types import PromptItem
 from ai_content_pipeline.profiles.repository import ProfileRepository
@@ -100,6 +102,19 @@ class ChapterOutcome:
     model: str | None
     used_fallback: bool
     invalid_attempts: list[str] = field(default_factory=list)
+    # Weeks (ISO Monday) whose days the AI reviewer doubted or rejected on
+    # every attempt, and why: a human should look at them.
+    reviews: dict[str, str] = field(default_factory=dict)
+
+
+# What the AI reviewer checks in a week of chapter days (`llm/review.py`).
+_CHAPTER_WEEK_CHECKS = [
+    "follows the brief in the context (its goal and conflict, where this week "
+    "starts and where it ends) and covers only this week's part of it;",
+    "continues the days written before it without contradicting them or "
+    "repeating their events;",
+    "gives each day something concrete that happens, different from the other days.",
+]
 
 
 def _build_router(refresh_model_cache: bool) -> ModelRouter:
@@ -592,6 +607,7 @@ class StoryManager:
         written = list(written_days or [])
         all_days: list[ChapterDay] = list(written)
         invalid_attempts: list[str] = []
+        reviews: dict[str, str] = {}
         max_attempt = 1
         used_fallback = False
         model: str | None = None
@@ -616,6 +632,8 @@ class StoryManager:
                 )
                 all_days.extend(day.stamped() for day in week_retried.value)
                 invalid_attempts.extend(week_retried.invalid_attempts)
+                if week_retried.review is not None:
+                    reviews[week_start] = week_retried.review
                 max_attempt = max(max_attempt, week_retried.attempt)
                 used_fallback = used_fallback or week_retried.used_fallback
                 model = week_retried.model
@@ -650,6 +668,7 @@ class StoryManager:
             model=model,
             used_fallback=used_fallback,
             invalid_attempts=invalid_attempts,
+            reviews=reviews,
         )
         return chapter, outcome
 
@@ -667,6 +686,17 @@ class StoryManager:
         storyline = _build_chapter_week_storyline(
             context, brief, week_index, generated_days, week_brief
         )
+        review: Callable[[list[ChapterDay]], Verdict] | None = None
+        if settings.text_review_enabled:
+            reviewer = TextReviewer(router, sensitive=True)
+
+            def review(days: list[ChapterDay]) -> Verdict:
+                return reviewer.review(
+                    storyline,
+                    to_json([day.model_dump(mode="json") for day in days]),
+                    _CHAPTER_WEEK_CHECKS,
+                )
+
         llm = BaseLLM(
             prompts=_chapter_week_prompts(week_index, weeks_total),
             previous_storyline=storyline,
@@ -697,6 +727,7 @@ class StoryManager:
                 f"chapter week {week_index + 1}/{weeks_total} for "
                 f"{self.profile.name} starting {week_start}"
             ),
+            review=review,
         )
 
     # ---------------- ensure (generate only if missing) ----------------
@@ -944,7 +975,11 @@ class StoryManager:
         return self.sync_hand_edits(arc, chapter)
 
     def write_chapter_week(
-        self, arc: Arc, week: str
+        self,
+        arc: Arc,
+        week: str,
+        before_save: Callable[[Chapter, ChapterOutcome], object] | None = None,
+        rewrite: bool = False,
     ) -> tuple[Chapter, ChapterOutcome | None]:
         """
         Writes the days of `week` alone, from its week brief when there is
@@ -952,13 +987,28 @@ class StoryManager:
         chapter a week at a time behind the approval gate. `week` must be the
         chapter's next unwritten week (its first one when there is no
         chapter yet), so the days always stay whole weeks from the start. A
-        week already written is returned as it is, with no outcome.
+        week already written is returned as it is, with no outcome, unless
+        `rewrite`: then its days are written again, and the days of every
+        later week, which continued the ones replaced, are dropped (the next
+        weeks to write again). `before_save` gets the chapter and the outcome
+        right before the chapter is saved.
         """
         brief, _, _ = self.ensure_chapter_brief(arc, week)
         existing = self.repository.get_chapter_covering(self.profile, week)
-        if existing is not None:
-            if existing.has_week(week):
+        if existing is not None and existing.has_week(week):
+            if not rewrite:
                 return existing, None
+            index = (
+                date.fromisoformat(week) - date.fromisoformat(existing.start_week)
+            ).days // DAYS_PER_WEEK
+            existing = (
+                existing.model_copy(
+                    update={"days": existing.days[: index * DAYS_PER_WEEK]}
+                )
+                if index
+                else None
+            )
+        if existing is not None:
             existing = self._partial_chapter(arc, brief, existing)
         written = existing.days if existing is not None else []
         expected = existing.next_week if existing is not None else brief.start_week
@@ -993,6 +1043,18 @@ class StoryManager:
                 "days": written + [day.stamped() for day in retried.value],
             }
         )
+        outcome = ChapterOutcome(
+            profile=self.profile.name,
+            start_week=brief.start_week,
+            attempt=retried.attempt,
+            max_attempts=retried.max_attempts,
+            model=retried.model,
+            used_fallback=retried.used_fallback,
+            invalid_attempts=retried.invalid_attempts,
+            reviews={week: retried.review} if retried.review is not None else {},
+        )
+        if before_save is not None:
+            before_save(chapter, outcome)
         self.repository.save_chapter(self.profile, chapter)
         logger.success(
             "Chapter for {} {}: week {}/{} written",
@@ -1001,18 +1063,14 @@ class StoryManager:
             week_index + 1,
             brief.weeks,
         )
-        return chapter, ChapterOutcome(
-            profile=self.profile.name,
-            start_week=brief.start_week,
-            attempt=retried.attempt,
-            max_attempts=retried.max_attempts,
-            model=retried.model,
-            used_fallback=retried.used_fallback,
-            invalid_attempts=retried.invalid_attempts,
-        )
+        return chapter, outcome
 
     def ensure_chapter(
-        self, arc: Arc, week: str, force: bool = False
+        self,
+        arc: Arc,
+        week: str,
+        force: bool = False,
+        before_save: Callable[[Chapter, ChapterOutcome], object] | None = None,
     ) -> tuple[Chapter, bool, ChapterOutcome | None]:
         """
         Same reuse-first contract as `ensure_arc`, one level down: a chapter
@@ -1022,7 +1080,8 @@ class StoryManager:
         a time that lacks `week` gets its remaining weeks. Weeks with a week
         brief are written from it. `force=True` regenerates the brief and
         every week, ignoring the week briefs, which may describe the old
-        chapter.
+        chapter. `before_save` gets a chapter it writes right before it is
+        saved.
         """
         existing = None
         if not force:
@@ -1049,7 +1108,10 @@ class StoryManager:
                 used_fallback=brief_outcome.used_fallback or outcome.used_fallback,
                 invalid_attempts=brief_outcome.invalid_attempts
                 + outcome.invalid_attempts,
+                reviews=outcome.reviews,
             )
+        if before_save is not None:
+            before_save(chapter, outcome)
         self.repository.save_chapter(self.profile, chapter)
         logger.success(
             "Chapter for {} generated: {} (+{}w)",

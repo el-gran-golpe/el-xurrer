@@ -13,7 +13,8 @@ from typing import Any
 
 from ai_content_pipeline.domain.types import PromptItem
 from ai_content_pipeline.llm.error_handlers.exceptions import NoCandidateModelsError
-from ai_content_pipeline.llm.retry import generate_with_retries
+from ai_content_pipeline.llm.retry import GenerationFailedError, generate_with_retries
+from ai_content_pipeline.llm.review import ReviewStatus, Verdict
 from ai_content_pipeline.llm.routing.classification.model_cache import ModelCache
 from ai_content_pipeline.llm.routing.model_router import ModelRouter
 from ai_content_pipeline.llm.routing.providers.base import LLMProvider
@@ -217,3 +218,131 @@ def test_sensitive_prompt_with_only_deepseek_available_retries_onto_deepseek_aga
     assert outcome.used_fallback is False
     assert deepseek_provider.calls == 2
     assert ("deepseek", "deepseek-chat") not in router._excluded
+
+
+# ---------------- AI review ----------------
+
+
+class _Reviewer:
+    """Returns scripted verdicts and, like a real reviewer call, moves the
+    router's `last_model` to its own model."""
+
+    def __init__(self, router: _FakeRouter, *verdicts: Verdict):
+        self.router = router
+        self.verdicts = list(verdicts)
+        self.seen: list = []
+
+    def __call__(self, value):
+        self.seen.append(value)
+        self.router.last_model = ("openrouter", "reviewer")
+        return self.verdicts.pop(0)
+
+
+_PASS = Verdict(ReviewStatus.PASS, "")
+
+
+def test_a_candidate_the_reviewer_passes_is_returned_without_a_review():
+    router = _FakeRouter(last_model=("openrouter", "writer"))
+    llm = _FakeLLM(router, [{"n": 1}])
+    review = _Reviewer(router, _PASS)
+
+    outcome = generate_with_retries(
+        llm, _identity, max_attempts=3, context="ctx", review=review
+    )
+
+    assert outcome.value == {"n": 1}
+    assert outcome.review is None
+    assert outcome.model == "openrouter/writer"
+    assert review.seen == [{"n": 1}]
+    assert router.excluded == []
+
+
+def test_a_rejected_candidate_is_regenerated_with_the_reviewers_feedback():
+    router = _FakeRouter(last_model=("openrouter", "writer"))
+    llm = _FakeLLM(router, [{"n": 1}, {"n": 2}])
+    review = _Reviewer(
+        router, Verdict(ReviewStatus.FAIL, "Day 2 repeats day 1."), _PASS
+    )
+
+    outcome = generate_with_retries(
+        llm, _identity, max_attempts=3, context="ctx", review=review
+    )
+
+    assert outcome.value == {"n": 2}
+    assert outcome.attempt == 2
+    assert outcome.review is None
+    assert outcome.invalid_attempts == [
+        "Rejected by the AI reviewer: Day 2 repeats day 1."
+    ]
+    assert llm.retry_feedback == "Day 2 repeats day 1."
+    # A content rejection is fixed by the feedback, not by another model.
+    assert router.excluded == []
+
+
+def test_a_doubted_candidate_is_returned_for_a_human_to_decide():
+    router = _FakeRouter()
+    llm = _FakeLLM(router, [{"n": 1}])
+    review = _Reviewer(router, Verdict(ReviewStatus.DOUBT, "Day 4 may be explicit."))
+
+    outcome = generate_with_retries(
+        llm, _identity, max_attempts=3, context="ctx", review=review
+    )
+
+    assert outcome.value == {"n": 1}
+    assert outcome.attempt == 1
+    assert outcome.review == "Day 4 may be explicit."
+    assert llm.call_count == 1
+
+
+def test_a_candidate_rejected_on_every_attempt_is_kept_for_a_human():
+    router = _FakeRouter()
+    llm = _FakeLLM(router, [{"n": 1}, {"n": 2}, {"n": 3}])
+    review = _Reviewer(
+        router, *(Verdict(ReviewStatus.FAIL, f"Problem {i}.") for i in (1, 2, 3))
+    )
+
+    outcome = generate_with_retries(
+        llm, _identity, max_attempts=3, context="ctx", review=review
+    )
+
+    assert outcome.value == {"n": 3}
+    assert outcome.attempt == 3
+    assert outcome.used_fallback is True
+    assert outcome.review == "Rejected by the AI reviewer on every attempt: Problem 3."
+    assert len(outcome.invalid_attempts) == 3
+
+
+def test_a_rejected_candidate_outlives_a_last_attempt_that_does_not_parse():
+    router = _FakeRouter()
+    llm = _FakeLLM(router, [{"n": 1}, ValueError("not JSON")])
+    review = _Reviewer(router, Verdict(ReviewStatus.FAIL, "Too short."))
+
+    outcome = generate_with_retries(
+        llm, _identity, max_attempts=2, context="ctx", review=review
+    )
+
+    assert outcome.value == {"n": 1}
+    assert outcome.attempt == 1
+    # Written before the last attempt moved to the paid fallback.
+    assert outcome.used_fallback is False
+    assert outcome.review == "Rejected by the AI reviewer on every attempt: Too short."
+    assert outcome.invalid_attempts == [
+        "Rejected by the AI reviewer: Too short.",
+        "not JSON",
+    ]
+
+
+def test_without_a_candidate_that_parses_it_still_raises_with_a_reviewer():
+    router = _FakeRouter()
+    llm = _FakeLLM(router, [ValueError("bad 1"), ValueError("bad 2")])
+    review = _Reviewer(router)
+
+    try:
+        generate_with_retries(
+            llm, _identity, max_attempts=2, context="ctx", review=review
+        )
+    except GenerationFailedError as e:
+        assert e.invalid_attempts == ["bad 1", "bad 2"]
+    else:
+        raise AssertionError("expected GenerationFailedError")
+    assert review.seen == []
