@@ -171,6 +171,11 @@ class Chapter(BaseModel):
     One tile of an arc: `weeks` consecutive weeks, day by day, platform-aware.
     The story the platforms actually read — `plan` only ever sees one week's
     `week_slice()` of this, never the arc.
+
+    `days` may hold only the first weeks: with the approval gate on, each
+    week is written once its week brief is approved, so a chapter grows a
+    week at a time. Whatever it holds is whole weeks, contiguous from
+    `start_week`.
     """
 
     arc_start_week: str
@@ -193,17 +198,16 @@ class Chapter(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def days_are_exactly_contiguous(self) -> "Chapter":
-        expected_count = self.weeks * DAYS_PER_WEEK
-        if len(self.days) != expected_count:
+    def days_are_whole_weeks_from_the_start(self) -> "Chapter":
+        count = len(self.days)
+        most = self.weeks * DAYS_PER_WEEK
+        if count == 0 or count % DAYS_PER_WEEK or count > most:
             raise ValueError(
-                f"Expected {expected_count} days ({self.weeks} week(s) x "
-                f"{DAYS_PER_WEEK}), got {len(self.days)}"
+                f"Expected whole weeks of {DAYS_PER_WEEK} days, from 1 to "
+                f"{self.weeks} week(s) ({most} days), got {count} days"
             )
         start = date.fromisoformat(self.start_week)
-        expected_dates = [
-            (start + timedelta(days=i)).isoformat() for i in range(expected_count)
-        ]
+        expected_dates = [(start + timedelta(days=i)).isoformat() for i in range(count)]
         actual_dates = [day.date for day in self.days]
         if actual_dates != expected_dates:
             raise ValueError(
@@ -211,6 +215,24 @@ class Chapter(BaseModel):
                 f"expected {expected_dates}, got {actual_dates}"
             )
         return self
+
+    @property
+    def written_weeks(self) -> int:
+        return len(self.days) // DAYS_PER_WEEK
+
+    @property
+    def next_week(self) -> str | None:
+        """The first week whose days are not written yet; None once the
+        chapter is complete."""
+        if self.written_weeks >= self.weeks:
+            return None
+        start = date.fromisoformat(self.start_week)
+        return (start + timedelta(weeks=self.written_weeks)).isoformat()
+
+    def has_week(self, week: str) -> bool:
+        """True when the days of `week` (an ISO Monday) are written."""
+        offset = (date.fromisoformat(week) - date.fromisoformat(self.start_week)).days
+        return offset >= 0 and offset + DAYS_PER_WEEK <= len(self.days)
 
     def week_slice(self, week: str) -> list[ChapterDay]:
         """The 7 `ChapterDay`s for `week` (an ISO Monday), in date order.
@@ -228,8 +250,8 @@ class Chapter(BaseModel):
             )
         if offset_days + DAYS_PER_WEEK > len(self.days):
             raise ValueError(
-                f"Chapter {self.start_week} ({self.weeks} week(s)) does not "
-                f"cover week {week}"
+                f"Chapter {self.start_week} ({self.weeks} week(s), "
+                f"{self.written_weeks} written) does not cover week {week}"
             )
         return self.days[offset_days : offset_days + DAYS_PER_WEEK]
 
@@ -284,6 +306,43 @@ class ChapterBrief(BaseModel):
     def end_week(self) -> str:
         start = date.fromisoformat(self.start_week)
         return (start + timedelta(weeks=self.weeks - 1)).isoformat()
+
+
+class WeekBrief(BaseModel):
+    """
+    What one week of a chapter has to do, written before its days: its
+    goal, conflict, where it starts and ends, which part of the chapter it
+    covers, and a summary. Like `ChapterBrief`, it fixes what happens and
+    where it is heading, not each day. Stored on its own, keyed by `week`,
+    and user-editable: with the approval gate on, the jobs DAG asks a human
+    to approve it before that week's days are written.
+    """
+
+    arc_start_week: str
+    chapter_start_week: str
+    week: str  # ISO Monday
+    title: str
+    goal: str
+    conflict: str
+    starting_point: str
+    ending_point: str
+    chapter_part: str  # which part of the chapter this week covers
+    summary: str
+
+    @field_validator("arc_start_week", "chapter_start_week", "week")
+    @classmethod
+    def week_fields_are_mondays(cls, value: str) -> str:
+        return _must_be_iso_monday(value)
+
+    @model_validator(mode="after")
+    def week_is_inside_its_chapter(self) -> "WeekBrief":
+        if not self.arc_start_week <= self.chapter_start_week <= self.week:
+            raise ValueError(
+                f"Week {self.week} must not start before its chapter "
+                f"{self.chapter_start_week}, nor that before its arc "
+                f"{self.arc_start_week}"
+            )
+        return self
 
 
 class ChapterWeekDays(BaseModel):

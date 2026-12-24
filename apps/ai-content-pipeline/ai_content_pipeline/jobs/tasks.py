@@ -13,6 +13,7 @@ from ai_content_pipeline.domain.plans import WeekPlan
 from ai_content_pipeline.domain.story import (
     Arc,
     ChapterBrief,
+    WeekBrief,
     chapter_boundaries_for_week,
     determine_new_arc_start,
 )
@@ -458,36 +459,43 @@ async def run_story(
                 raise StoryWaiting(
                     f"arc {profile.name} {arc.start_week} waits for approval"
                 )
-            if (
-                settings.story_approval_required
-                and repository.get_chapter_covering(profile, week) is None
+            covering = repository.get_chapter_covering(profile, week)
+            wrote_weeks = False
+            if settings.story_approval_required and (
+                covering is None or not covering.has_week(week)
             ):
                 _gate_chapter_brief(manager, store, profile, arc, week, job.id, run_id)
+                wrote_weeks = _write_weeks_through(
+                    manager, store, repository, profile, arc, week, job.id, run_id
+                )
 
+            # A chapter that has W's days is reused as it is, even if only its
+            # first weeks are written, so the later weeks keep their gate.
             chapter, chapter_generated, chapter_outcome = manager.ensure_chapter(
                 arc, week
             )
-            store.record_event(
-                run_id,
-                job.id,
-                JobType.STORY,
-                profile.name,
-                None,
-                week,
-                JobEventKind.CHAPTER_DONE
-                if chapter_generated
-                else JobEventKind.CHAPTER_REUSED,
-                detail=(
-                    {
-                        "start_week": chapter.start_week,
-                        "attempt": chapter_outcome.attempt,
-                        "model": chapter_outcome.model,
-                        "used_fallback": chapter_outcome.used_fallback,
-                    }
-                    if chapter_outcome is not None
-                    else {"start_week": chapter.start_week}
-                ),
-            )
+            if not wrote_weeks:
+                store.record_event(
+                    run_id,
+                    job.id,
+                    JobType.STORY,
+                    profile.name,
+                    None,
+                    week,
+                    JobEventKind.CHAPTER_DONE
+                    if chapter_generated
+                    else JobEventKind.CHAPTER_REUSED,
+                    detail=(
+                        {
+                            "start_week": chapter.start_week,
+                            "attempt": chapter_outcome.attempt,
+                            "model": chapter_outcome.model,
+                            "used_fallback": chapter_outcome.used_fallback,
+                        }
+                        if chapter_outcome is not None
+                        else {"start_week": chapter.start_week}
+                    ),
+                )
     except StoryWaiting as e:
         logger.info("{} not planned yet: {}", job.id, e)
         return
@@ -573,6 +581,119 @@ def _brief_approval_request(
     )
 
 
+def _week_brief_approval_request(
+    store: JobStore, profile: Profile, requests: list[int]
+) -> Callable[[WeekBrief], object] | None:
+    """Same as `_approval_request`, for a generated week brief."""
+    if not settings.story_approval_required:
+        return None
+    return lambda brief: requests.append(
+        approvals.request_week_brief_approval(store, profile.name, brief)
+    )
+
+
+def _write_weeks_through(
+    manager: StoryManager,
+    store: JobStore,
+    repository: ProfileRepository,
+    profile: Profile,
+    arc: Arc,
+    week: str,
+    job_id: str,
+    run_id: str,
+) -> bool:
+    """
+    With the gate on, writes the missing weeks of the chapter covering
+    `week` up to it, in order, each once its week brief is approved
+    (`_gate_week_brief`); raises `StoryWaiting` at the first one that is
+    not. Each written week is a `chapter_done` event with `stage: week`.
+    Returns whether it wrote any. A write after which the chapter still
+    lacks that week raises, so a chapter that does not grow can never call
+    the model again and again within one job.
+    """
+    wrote = False
+    last_written: str | None = None
+    while True:
+        chapter = repository.get_chapter_covering(profile, week)
+        if chapter is not None and chapter.has_week(week):
+            return wrote
+        if chapter is None:
+            next_week = manager.ensure_chapter_brief(arc, week)[0].start_week
+        elif chapter.next_week is not None:
+            next_week = chapter.next_week
+        else:
+            raise RuntimeError(
+                f"Chapter {chapter.start_week} is complete but has no days for "
+                f"week {week}"
+            )
+        if next_week == last_written:
+            raise RuntimeError(
+                f"Week {next_week} was written, but the chapter covering week "
+                f"{week} still has no days for week {next_week}"
+            )
+        _gate_week_brief(manager, store, profile, arc, next_week, job_id, run_id)
+        chapter, outcome = manager.write_chapter_week(arc, next_week)
+        store.record_event(
+            run_id,
+            job_id,
+            JobType.STORY,
+            profile.name,
+            None,
+            week,
+            JobEventKind.CHAPTER_DONE,
+            detail=_story_detail(chapter.start_week, outcome)
+            | {"stage": "week", "week": next_week},
+        )
+        wrote = True
+        last_written = next_week
+
+
+def _gate_week_brief(
+    manager: StoryManager,
+    store: JobStore,
+    profile: Profile,
+    arc: Arc,
+    week: str,
+    job_id: str,
+    run_id: str,
+) -> None:
+    """Same as `_gate_chapter_brief`, for the brief of one week: generated
+    (or regenerated after a rejection) and asked about before it is
+    written, a `chapter_done` event with `stage: week_brief`, and
+    `StoryWaiting` until it is approved."""
+    with approvals.undone_unless_saved(store) as requests:
+        brief, generated, outcome = manager.ensure_week_brief(
+            arc,
+            week,
+            before_save=_week_brief_approval_request(store, profile, requests),
+        )
+    if approvals.is_rejected(store, approvals.WEEK_BRIEF, profile.name, week):
+        logger.info(
+            "Week brief {} {} was rejected; generating a new one", profile.name, week
+        )
+        with approvals.undone_unless_saved(store) as requests:
+            brief, generated, outcome = manager.ensure_week_brief(
+                arc,
+                week,
+                force=True,
+                before_save=_week_brief_approval_request(store, profile, requests),
+            )
+    if generated:
+        store.record_event(
+            run_id,
+            job_id,
+            JobType.STORY,
+            profile.name,
+            None,
+            week,
+            JobEventKind.CHAPTER_DONE,
+            detail=_story_detail(brief.chapter_start_week, outcome)
+            | {"stage": "week_brief", "week": week},
+        )
+    if not approvals.is_approved(store, approvals.WEEK_BRIEF, profile.name, week):
+        raise StoryWaiting(f"week brief {profile.name} {week} waits for approval")
+
+
 def _gate_chapter_brief(
     manager: StoryManager,
     store: JobStore,
@@ -583,8 +704,8 @@ def _gate_chapter_brief(
     run_id: str,
 ) -> None:
     """
-    For a week with no chapter yet: ensures the brief of the chapter
-    covering it exists (generating it, or a new one in place of a rejected
+    For a week whose days are not written yet: ensures the brief of the
+    chapter covering it exists (generating it, or a new one in place of a rejected
     one, and asking for its approval before it is written) and raises
     `StoryWaiting` until it is approved. A generated brief is recorded as a
     `chapter_done` event with `stage: brief`.
@@ -675,6 +796,10 @@ def _ask_ahead(
         ):
             return
         if not _ask_chapter_brief_ahead(
+            manager, store, repository, profile, future, run_id, llm_retry_after
+        ):
+            return
+        if not _ask_week_brief_ahead(
             manager, store, repository, profile, future, run_id, llm_retry_after
         ):
             return
@@ -791,6 +916,66 @@ def _ask_chapter_brief_ahead(
         )
     except Exception as e:
         _record_ahead_failure(store, profile, slot, future, run_id, "chapter brief", e)
+    return False
+
+
+def _ask_week_brief_ahead(
+    manager: StoryManager,
+    store: JobStore,
+    repository: ProfileRepository,
+    profile: Profile,
+    future: str,
+    run_id: str,
+    llm_retry_after: timedelta | None,
+) -> bool:
+    """
+    True when the days of `future` are written, or its week brief is
+    approved. Otherwise, once the brief of its chapter is approved,
+    generates its week brief when it is missing or rejected (asking for its
+    approval) and returns False. Events go under `future`'s own `story` job
+    id; same failure handling and retry wait as `_ask_arc_ahead`.
+    """
+    try:
+        chapter = repository.get_chapter_covering(profile, future)
+        if chapter is not None and chapter.has_week(future):
+            return True
+        arc = repository.get_arc_covering(profile, future)
+        brief = repository.get_chapter_brief_covering(profile, future)
+        if (
+            arc is None
+            or brief is None
+            or not approvals.is_approved(
+                store, approvals.CHAPTER_BRIEF, profile.name, brief.start_week
+            )
+        ):
+            return False
+        existing = repository.get_week_brief(profile, future)
+        if existing is not None:
+            kind = approvals.WEEK_BRIEF
+            if approvals.is_approved(store, kind, profile.name, future):
+                return True
+            if not approvals.is_rejected(store, kind, profile.name, future):
+                return False  # still waiting for an answer
+        if _failed_within(store, story_job_id(profile, future), llm_retry_after):
+            return False
+        with approvals.undone_unless_saved(store) as requests:
+            week_brief, _generated, outcome = manager.ensure_week_brief(
+                arc,
+                future,
+                force=existing is not None,
+                before_save=_week_brief_approval_request(store, profile, requests),
+            )
+        _record_ahead(
+            store,
+            profile,
+            future,
+            run_id,
+            JobEventKind.CHAPTER_DONE,
+            _story_detail(week_brief.chapter_start_week, outcome)
+            | {"stage": "week_brief", "generated_ahead_for": future},
+        )
+    except Exception as e:
+        _record_ahead_failure(store, profile, future, future, run_id, "week brief", e)
     return False
 
 

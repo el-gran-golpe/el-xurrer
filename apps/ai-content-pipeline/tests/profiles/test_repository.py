@@ -5,7 +5,13 @@ import pytest
 from ai_content_pipeline.domain.plans import DayPlan, PostPlan, WeekPlan
 from ai_content_pipeline.domain.story import Arc, StoryConfig
 from ai_content_pipeline.domain.types import Platform, Profile
-from conftest import make_chapter, make_chapter_brief, repository_for, write_persona
+from conftest import (
+    make_chapter,
+    make_chapter_brief,
+    make_week_brief,
+    repository_for,
+    write_persona,
+)
 
 PLAN = WeekPlan(
     week="week_1",
@@ -373,3 +379,59 @@ def test_get_chapters_of_arc_returns_only_that_arcs_chapters_sorted(profile: Pro
     chapters = repo.get_chapters_of_arc(profile, "2026-10-05")
 
     assert [c.start_week for c in chapters] == ["2026-10-05", "2026-11-02"]
+
+
+def test_week_brief_file_exists_also_sees_a_file_that_does_not_read_back(
+    profile: Profile,
+):
+    repo = repository_for(profile)
+    repo.save_week_brief(
+        profile, make_week_brief("2026-10-05", chapter_start_week="2026-10-05")
+    )
+    stored = profile.platform_info[Platform.META].inputs_path.parents[1] / "story"
+    (stored / "week_briefs" / "2026-10-12.json").write_text("{not json", "utf-8")
+
+    assert repo.get_week_brief(profile, "2026-10-12") is None
+    assert repo.week_brief_file_exists(profile, "2026-10-05")
+    assert repo.week_brief_file_exists(profile, "2026-10-12")
+    assert not repo.week_brief_file_exists(profile, "2026-10-19")
+
+
+def test_save_week_brief_and_get_week_brief_round_trip(profile: Profile):
+    repo = repository_for(profile)
+    first = make_week_brief("2026-10-05", chapter_start_week="2026-10-05")
+    second = make_week_brief("2026-10-12", chapter_start_week="2026-10-05")
+    other_chapter = make_week_brief("2026-11-02", chapter_start_week="2026-11-02")
+
+    for brief in (second, first, other_chapter):
+        repo.save_week_brief(profile, brief)
+
+    assert repo.get_week_brief(profile, "2026-10-12") == second
+    assert repo.get_week_brief(profile, "2026-10-19") is None
+    assert repo.get_week_briefs_of_chapter(profile, "2026-10-05") == [first, second]
+    stored = profile.platform_info[Platform.META].inputs_path.parents[1] / "story"
+    assert (stored / "week_briefs" / "2026-10-12.json").is_file()
+
+
+def test_a_week_brief_saved_under_another_weeks_name_is_skipped(
+    profile: Profile,
+):
+    repository = repository_for(profile)
+    brief = make_week_brief("2026-10-12", chapter_start_week="2026-10-05")
+    path = repository._week_briefs_dir(profile) / "2026-10-19.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(brief.model_dump()), encoding="utf-8")
+
+    assert repository.get_week_brief(profile, "2026-10-12") is None
+    assert repository.get_week_brief(profile, "2026-10-19") is None
+    assert repository.get_week_briefs_of_chapter(profile, "2026-10-05") == []
+
+
+def test_a_week_brief_file_is_not_overwritten_unless_replacing(profile: Profile):
+    repo = repository_for(profile)
+    brief = make_week_brief("2026-10-12", chapter_start_week="2026-10-05")
+    repo.save_week_brief(profile, brief)
+
+    with pytest.raises(FileExistsError, match="Fix it or delete it"):
+        repo.save_week_brief(profile, brief)
+    repo.save_week_brief(profile, brief, replace=True)

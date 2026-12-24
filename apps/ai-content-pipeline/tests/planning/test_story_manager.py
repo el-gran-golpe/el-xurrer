@@ -6,12 +6,15 @@ import pytest
 from ai_content_pipeline.domain.story import Arc
 from ai_content_pipeline.domain.types import Platform, Profile
 from conftest import (
+    make_chapter,
     make_chapter_brief,
+    make_week_brief,
     repository_for,
     write_arc,
     write_chapter,
     write_chapter_brief,
     write_persona,
+    write_week_brief,
 )
 from ai_content_pipeline.planning import story_manager as story_manager_module
 from ai_content_pipeline.planning.story_manager import (
@@ -666,6 +669,292 @@ def test_a_missing_chapter_without_a_brief_saves_its_brief_too(profile: Profile)
     brief = repository_for(profile).get_chapter_brief_covering(profile, "2026-10-05")
     assert brief is not None and brief.goal == "chapter goal"
     assert chapter.title == "A chapter"
+
+
+# ---------------- week briefs and week-at-a-time chapters ----------------
+
+
+def _week_brief_reply(title: str = "A week") -> dict:
+    return {
+        "title": title,
+        "goal": "week goal",
+        "conflict": "week conflict",
+        "starting_point": "week start",
+        "ending_point": "week end",
+        "chapter_part": "the opening of the chapter",
+        "summary": "week summary",
+    }
+
+
+def _chapter_with_brief(profile: Profile) -> Arc:
+    arc = write_arc(profile, "2026-10-05", weeks=12)
+    write_chapter_brief(profile, "2026-10-05", weeks=4, arc_start_week=arc.start_week)
+    return arc
+
+
+def test_ensure_week_brief_generates_saves_and_then_reuses_it(profile: Profile):
+    arc = _chapter_with_brief(profile)
+    FakeBaseLLM.replies["week_brief_1"] = [_week_brief_reply()]
+    manager = _manager(profile)
+
+    brief, generated, outcome = manager.ensure_week_brief(arc, "2026-10-12")
+    again, generated_again, _ = manager.ensure_week_brief(arc, "2026-10-12")
+
+    assert generated and outcome is not None and not generated_again
+    assert again == brief
+    assert (brief.week, brief.chapter_start_week) == ("2026-10-12", "2026-10-05")
+    assert "This chapter's brief: Test chapter" in (
+        FakeBaseLLM.instances[0].previous_storyline
+    )
+    assert repository_for(profile).get_week_brief(profile, "2026-10-12") == brief
+
+
+def test_a_week_brief_builds_on_the_briefs_of_the_earlier_weeks(profile: Profile):
+    arc = _chapter_with_brief(profile)
+    write_week_brief(
+        profile,
+        "2026-10-05",
+        chapter_start_week="2026-10-05",
+        arc_start_week=arc.start_week,
+    )
+    FakeBaseLLM.replies["week_brief_1"] = [_week_brief_reply()]
+
+    _manager(profile).ensure_week_brief(arc, "2026-10-12")
+
+    storyline = FakeBaseLLM.instances[0].previous_storyline
+    assert "Briefs of the earlier weeks of this chapter" in storyline
+    assert "week 2026-10-05 summary" in storyline
+
+
+def test_ensure_week_brief_saves_nothing_when_before_save_fails(profile: Profile):
+    arc = _chapter_with_brief(profile)
+    FakeBaseLLM.replies["week_brief_0"] = [_week_brief_reply()]
+
+    def refuse(brief):
+        raise RuntimeError("database is locked")
+
+    with pytest.raises(RuntimeError):
+        _manager(profile).ensure_week_brief(arc, "2026-10-05", before_save=refuse)
+
+    assert repository_for(profile).get_week_brief(profile, "2026-10-05") is None
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{not json",
+        # A valid brief, but of another week: the lookup skips it too.
+        json.dumps(
+            make_week_brief("2026-10-19", chapter_start_week="2026-10-05").model_dump()
+        ),
+    ],
+    ids=["unreadable", "another_week"],
+)
+def test_a_week_brief_file_that_does_not_read_back_fails_before_generating_or_asking(
+    profile: Profile, content: str
+):
+    """Same rule as for a chapter brief: the save would refuse to overwrite
+    the file, so it fails before the approval is asked."""
+    arc = _chapter_with_brief(profile)
+    profile_dir = profile.platform_info[Platform.META].inputs_path.parents[1]
+    path = profile_dir / "story" / "week_briefs" / "2026-10-12.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(content, encoding="utf-8")
+    FakeBaseLLM.replies["week_brief_1"] = [_week_brief_reply()]
+    asked = []
+
+    with pytest.raises(FileExistsError, match="Fix it or delete it"):
+        _manager(profile).ensure_week_brief(arc, "2026-10-12", before_save=asked.append)
+
+    assert asked == []
+    assert FakeBaseLLM.instances == []
+    assert path.read_text("utf-8") == content
+
+
+def test_a_week_brief_of_another_chapter_is_neither_used_nor_replaced(
+    profile: Profile,
+):
+    arc = _chapter_with_brief(profile)
+    write_week_brief(profile, "2026-10-12", chapter_start_week="2026-10-12")
+
+    for force in (False, True):
+        with pytest.raises(ValueError, match="does not fit chapter 2026-10-05"):
+            _manager(profile).ensure_week_brief(arc, "2026-10-12", force=force)
+
+    assert FakeBaseLLM.instances == []
+
+
+def test_write_chapter_week_grows_the_chapter_one_week_at_a_time(profile: Profile):
+    arc = _chapter_with_brief(profile)
+    for week_index in range(2):
+        FakeBaseLLM.replies[f"chapter_week_{week_index}"] = [
+            _chapter_week_reply("2026-10-05", week_index)
+        ]
+    manager = _manager(profile)
+
+    first, _ = manager.write_chapter_week(arc, "2026-10-05")
+    second, outcome = manager.write_chapter_week(arc, "2026-10-12")
+
+    assert (first.written_weeks, second.written_weeks) == (1, 2)
+    assert second.days[:7] == first.days
+    assert second.title == "Test chapter" and outcome.attempt == 1
+    stored = repository_for(profile).get_chapter_covering(profile, "2026-10-05")
+    assert stored == second
+    week1 = FakeBaseLLM.instances[1].previous_storyline
+    assert "situation 6" in week1  # the first week's days, for continuity
+
+
+def test_write_chapter_week_follows_the_week_brief(profile: Profile):
+    arc = _chapter_with_brief(profile)
+    write_week_brief(
+        profile,
+        "2026-10-05",
+        chapter_start_week="2026-10-05",
+        arc_start_week=arc.start_week,
+    )
+    FakeBaseLLM.replies["chapter_week_0"] = [_chapter_week_reply("2026-10-05", 0)]
+
+    _manager(profile).write_chapter_week(arc, "2026-10-05")
+
+    storyline = FakeBaseLLM.instances[0].previous_storyline
+    assert "This week's brief: Week 2026-10-05" in storyline
+    assert "Part of the chapter: part of the chapter" in storyline
+
+
+@pytest.mark.parametrize("week", ["2026-10-12", "2026-10-19"])
+def test_write_chapter_week_never_skips_a_week(profile: Profile, week):
+    arc = _chapter_with_brief(profile)
+    if week == "2026-10-19":
+        write_chapter(profile, "2026-10-05", weeks=4, arc_start_week=arc.start_week)
+        partial = make_chapter("2026-10-05", weeks=4, arc_start_week=arc.start_week)
+        partial = partial.model_copy(update={"days": partial.days[:7]})
+        repository_for(profile).save_chapter(profile, partial)
+
+    with pytest.raises(ValueError, match="cannot be written before week"):
+        _manager(profile).write_chapter_week(arc, week)
+
+    assert FakeBaseLLM.instances == []
+
+
+def test_ensure_chapter_finishes_a_chapter_written_a_week_at_a_time(
+    profile: Profile,
+):
+    """A chapter the DAG wrote a week at a time, reached by a command
+    without the gate: its written weeks stay, the rest are written."""
+    arc = _chapter_with_brief(profile)
+    partial = make_chapter("2026-10-05", weeks=4, arc_start_week=arc.start_week)
+    partial = partial.model_copy(
+        update={"days": [d.stamped() for d in partial.days[:7]]}
+    )
+    repository_for(profile).save_chapter(profile, partial)
+    for week_index in range(1, 4):
+        FakeBaseLLM.replies[f"chapter_week_{week_index}"] = [
+            _chapter_week_reply("2026-10-05", week_index)
+        ]
+
+    chapter, generated, _ = _manager(profile).ensure_chapter(arc, "2026-10-19")
+
+    assert generated and chapter.written_weeks == 4
+    assert chapter.days[:7] == partial.days
+    assert [i.cache_key for i in FakeBaseLLM.instances] == [
+        "chapter_week_1",
+        "chapter_week_2",
+        "chapter_week_3",
+    ]
+
+
+def test_write_chapter_week_returns_a_week_already_written_as_it_is(
+    profile: Profile,
+):
+    """A retried story job never rewrites, nor fails on, a written week."""
+    arc = _chapter_with_brief(profile)
+    write_chapter(profile, "2026-10-05", weeks=4, arc_start_week=arc.start_week)
+
+    chapter, outcome = _manager(profile).write_chapter_week(arc, "2026-10-19")
+
+    assert outcome is None and chapter.written_weeks == 4
+    assert FakeBaseLLM.instances == []
+
+
+def test_write_chapter_week_refuses_a_chapter_that_does_not_fit_its_brief(
+    profile: Profile,
+):
+    arc = _chapter_with_brief(profile)  # the brief has 4 weeks
+    partial = make_chapter("2026-10-05", weeks=3, arc_start_week=arc.start_week)
+    partial = partial.model_copy(update={"days": partial.days[:7]})
+    repository_for(profile).save_chapter(profile, partial)
+
+    with pytest.raises(ValueError, match="does not fit its brief"):
+        _manager(profile).write_chapter_week(arc, "2026-10-12")
+
+    assert FakeBaseLLM.instances == []
+
+
+@pytest.mark.parametrize("grow", ["write_chapter_week", "ensure_chapter"])
+def test_a_partial_chapter_gets_its_hand_edits_synced_before_it_grows(
+    profile: Profile, grow
+):
+    start = _future_monday()
+    second = (date.fromisoformat(start) + timedelta(weeks=1)).isoformat()
+    arc = write_arc(profile, start, weeks=12)
+    write_chapter_brief(profile, start, weeks=4, arc_start_week=start)
+    partial = make_chapter(start, weeks=4, arc_start_week=start)
+    partial = partial.model_copy(
+        update={"days": [d.stamped() for d in partial.days[:7]]}
+    )
+    _edit_day(profile, partial, 2, situation="She rehearses in a park")
+    FakeBaseLLM.replies["chapter_angles_refresh"] = [
+        {
+            "days": [
+                {
+                    "date": partial.days[2].date,
+                    "angles": {"meta": "new meta", "fanvue": "new fv"},
+                }
+            ]
+        }
+    ]
+    for week_index in range(1, 4):
+        FakeBaseLLM.replies[f"chapter_week_{week_index}"] = [
+            _chapter_week_reply(start, week_index)
+        ]
+
+    getattr(_manager(profile), grow)(arc, second)
+
+    keys = [i.cache_key for i in FakeBaseLLM.instances]
+    assert keys[:2] == ["chapter_angles_refresh", "chapter_week_1"]
+    chapter = repository_for(profile).get_chapter_covering(profile, start)
+    assert chapter.written_weeks == (2 if grow == "write_chapter_week" else 4)
+    assert chapter.days[2].angles == {"meta": "new meta", "fanvue": "new fv"}
+
+
+def test_ensure_chapter_reuses_a_partial_chapter_that_has_the_week(
+    profile: Profile,
+):
+    arc = _chapter_with_brief(profile)
+    partial = make_chapter("2026-10-05", weeks=4, arc_start_week=arc.start_week)
+    partial = partial.model_copy(update={"days": partial.days[:7]})
+    repository_for(profile).save_chapter(profile, partial)
+
+    chapter, generated, _ = _manager(profile).ensure_chapter(arc, "2026-10-05")
+
+    assert not generated and chapter.written_weeks == 1
+    assert FakeBaseLLM.instances == []
+
+
+def test_a_forced_chapter_ignores_the_week_briefs_of_the_old_one(profile: Profile):
+    arc = _chapter_with_brief(profile)
+    write_week_brief(
+        profile,
+        "2026-10-05",
+        chapter_start_week="2026-10-05",
+        arc_start_week=arc.start_week,
+    )
+    _set_chapter_replies("2026-10-05", weeks=4)
+
+    _manager(profile).ensure_chapter(arc, "2026-10-05", force=True)
+
+    week0 = next(i for i in FakeBaseLLM.instances if i.cache_key == "chapter_week_0")
+    assert "This week's brief" not in week0.previous_storyline
 
 
 # ---------------- hand edits ----------------

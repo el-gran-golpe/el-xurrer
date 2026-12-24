@@ -6,7 +6,7 @@ in the jobs DB; Telegram and the CLI only call these commands.
 from datetime import timedelta
 
 import pytest
-from conftest import make_chapter_brief
+from conftest import make_chapter_brief, make_week_brief
 
 from ai_content_pipeline.config import settings
 from ai_content_pipeline.domain.story import Arc
@@ -208,9 +208,33 @@ def test_a_chapter_brief_is_asked_and_answered_like_an_arc():
     result = approvals.decide(store, approval_id, approve=True, by="cli")
     assert result.message == (
         f"#{approval_id} chapter brief haru {WEEK} approved: the next run "
-        "writes its days and plans."
+        "writes its week briefs, days and plans."
     )
     assert approvals.is_approved(store, approvals.CHAPTER_BRIEF, "haru", WEEK)
+
+
+def test_a_week_brief_is_asked_and_answered_like_an_arc():
+    store = _store()
+    brief = make_week_brief(WEEK, chapter_start_week=WEEK)
+
+    approval_id = approvals.request_week_brief_approval(store, "haru", brief)
+
+    assert not approvals.is_approved(store, approvals.WEEK_BRIEF, "haru", WEEK)
+    assert approvals.is_approved(store, approvals.CHAPTER_BRIEF, "haru", WEEK)
+    (notice,) = store.unsent_notices()
+    assert notice["text"].startswith(
+        f"Week brief for haru, week {WEEK} (chapter from {WEEK})"
+    )
+    assert "Part of the chapter: part of the chapter" in notice["text"]
+    assert notice["text"].endswith(
+        approvals._ANSWER_HINT.format(unlocks="its days and plans")
+    )
+    result = approvals.decide(store, approval_id, approve=True, by="cli")
+    assert result.message == (
+        f"#{approval_id} week brief haru {WEEK} approved: the next run "
+        "writes its days and plans."
+    )
+    assert approvals.is_approved(store, approvals.WEEK_BRIEF, "haru", WEEK)
 
 
 def test_a_long_chapter_brief_request_fits_one_telegram_message():

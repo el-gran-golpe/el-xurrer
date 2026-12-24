@@ -1,6 +1,6 @@
 """
-Human approval of the story the pipeline generates: arcs and chapter briefs.
-An arc or chapter brief the story step generates is held, with everything
+Human approval of the story the pipeline generates: arcs, chapter briefs
+and week briefs. One the story step generates is held, with everything
 below it, until someone approves it on Telegram or with `jobs approve`; a
 rejected one is generated again and asked again. These are the reconciler's commands: Telegram and the
 CLI only call them, so another front end would just be one more caller.
@@ -22,14 +22,19 @@ from typing import Any
 from loguru import logger
 
 from ai_content_pipeline.config import settings
-from ai_content_pipeline.domain.story import Arc, ChapterBrief
+from ai_content_pipeline.domain.story import Arc, ChapterBrief, WeekBrief
 from ai_content_pipeline.jobs.store import JobStore
 
 ARC = "arc"
 CHAPTER_BRIEF = "chapter_brief"
-_LABELS = {ARC: "arc", CHAPTER_BRIEF: "chapter brief"}
+WEEK_BRIEF = "week_brief"
+_LABELS = {ARC: "arc", CHAPTER_BRIEF: "chapter brief", WEEK_BRIEF: "week brief"}
 # What an approval lets the next run write.
-_UNLOCKS = {ARC: "its chapters and plans", CHAPTER_BRIEF: "its days and plans"}
+_UNLOCKS = {
+    ARC: "its chapters and plans",
+    CHAPTER_BRIEF: "its week briefs, days and plans",
+    WEEK_BRIEF: "its days and plans",
+}
 CALLBACK_PREFIX = "approval"
 # Telegram rejects messages over 4096 characters. Each field is clipped, and
 # `_fit` cuts the body when many fields still add up to more, never the
@@ -145,6 +150,26 @@ def chapter_brief_approval_text(
     return _fit(lines, CHAPTER_BRIEF)
 
 
+def week_brief_approval_text(profile: str, brief: WeekBrief, approval_id: int) -> str:
+    return _fit(
+        [
+            f"Week brief for {profile}, week {brief.week} (chapter from "
+            f"{brief.chapter_start_week}), waits for your approval "
+            f"(#{approval_id}):",
+            "",
+            _clip(brief.title, _FIELD_CHARS),
+            f"Goal: {_clip(brief.goal, _FIELD_CHARS)}",
+            f"Conflict: {_clip(brief.conflict, _FIELD_CHARS)}",
+            f"From: {_clip(brief.starting_point, _FIELD_CHARS)}",
+            f"To: {_clip(brief.ending_point, _FIELD_CHARS)}",
+            f"Part of the chapter: {_clip(brief.chapter_part, _FIELD_CHARS)}",
+            "",
+            _clip(brief.summary, _SUMMARY_CHARS),
+        ],
+        WEEK_BRIEF,
+    )
+
+
 def _buttons(approval_id: int) -> dict[str, Any]:
     # `callback_data` takes at most 64 bytes: only the short DB id travels.
     return {
@@ -223,6 +248,16 @@ def request_chapter_brief_approval(
         profile,
         brief.start_week,
         lambda approval_id: chapter_brief_approval_text(profile, brief, approval_id),
+    )
+
+
+def request_week_brief_approval(store: JobStore, profile: str, brief: WeekBrief) -> int:
+    return _request(
+        store,
+        WEEK_BRIEF,
+        profile,
+        brief.week,
+        lambda approval_id: week_brief_approval_text(profile, brief, approval_id),
     )
 
 
