@@ -127,6 +127,16 @@ class Settings(BaseSettings):
     image_review_attempts: int = Field(
         default=3, ge=1, validation_alias="IMAGE_REVIEW_ATTEMPTS"
     )
+    # Every generated image (Meta and Fanvue) nobody has to approve, a Meta
+    # one the AI reviewer passed or any Fanvue one, is sent to Telegram and
+    # goes ahead on its own unless someone vetoes it before its week's
+    # deadline: Monday 00:00 local time minus the hours below. The margin
+    # leaves time to generate a vetoed image again before the week starts.
+    # Nothing is asked without a Telegram chat (`TELEGRAM_*` above).
+    veto_enabled: bool = Field(default=True, validation_alias="VETO_ENABLED")
+    veto_deadline_margin_hours: int = Field(
+        default=24, ge=0, validation_alias="VETO_DEADLINE_MARGIN_HOURS"
+    )
     # An arc the story step generates waits for a human approval (Telegram
     # or `jobs approve`) before its chapters and plans are written.
     story_approval_required: bool = Field(

@@ -602,3 +602,36 @@ def test_a_photo_still_waiting_for_an_answer_is_sent_again_before_it_is_deleted(
     assert sorted(message for _, message in api.deleted) == [301, 302]
     assert len(api.photos) == 3
     assert api.photos[-1] == first
+
+
+def test_a_photo_open_to_a_veto_is_deleted_and_not_sent_again(tmp_path):
+    """Only a request that holds something must stay in the chat: a veto
+    goes ahead on its own, and `jobs reject` still takes it."""
+    db = tmp_path / "state.db"
+    store = JobStore(db)
+    image = tmp_path / "day_1" / "pic.jpeg"
+    image.parent.mkdir()
+    image.write_bytes(b"jpeg")
+    veto = approvals.request_image_veto(
+        store,
+        "haru",
+        Platform.META,
+        "2027-03-08",
+        image,
+        "A run",
+        approvals.veto_deadline("2027-03-08"),
+    )
+    store.close()
+    api = FakeAPI()
+    bot = _bot(db, api)
+    bot.run_once()
+    store = JobStore(db)
+    # As if 47 hours had passed.
+    store.delete_sent_photo(f"{approvals.CALLBACK_PREFIX}:{veto}")
+    store.close()
+
+    bot.run_once()
+    bot.run_once()
+
+    assert [message for _, message in api.deleted] == [301]
+    assert len(api.photos) == 1

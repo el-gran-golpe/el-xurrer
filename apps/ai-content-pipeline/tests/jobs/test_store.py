@@ -644,3 +644,54 @@ def test_a_sent_photo_can_be_deleted_right_away_and_text_never_is(tmp_path):
     store.delete_sent_photo("text")
 
     assert [n["id"] for n in store.notices_to_delete()] == [photo_id]
+
+
+def test_schema_adds_the_veto_column_to_an_older_approvals_table(tmp_path):
+    db_path = tmp_path / "state.db"
+    old_conn = sqlite3.connect(str(db_path))
+    old_conn.executescript(
+        """
+        CREATE TABLE approvals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL,
+            profile TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'replaced')),
+            requested_at TEXT NOT NULL,
+            decided_at TEXT,
+            decided_by TEXT
+        );
+        INSERT INTO approvals (kind, profile, subject, status, requested_at)
+        VALUES ('arc', 'haru', '2027-01-04', 'pending', '2026-12-20T00:00:00+00:00');
+        """
+    )
+    old_conn.commit()
+    old_conn.close()
+
+    store = JobStore(db_path)
+    veto = store.add_approval(
+        "image",
+        "haru",
+        "meta 2027-01-04/day_1/a.jpeg",
+        veto_until="2027-01-03T18:00:00+00:00",
+    )
+
+    # A request open to a veto goes ahead on its own: nothing waits for it.
+    assert [row["subject"] for row in store.pending_approvals()] == ["2027-01-04"]
+    before = datetime(2027, 1, 3, tzinfo=timezone.utc)
+    assert [row["id"] for row in store.open_vetoes(before)] == [veto]
+    assert store.open_vetoes(datetime(2027, 1, 4, tzinfo=timezone.utc)) == []
+    store.close()
+
+
+def test_a_veto_closed_meanwhile_cannot_be_rejected(tmp_path):
+    """The deadline check and the answer are one statement: a veto read
+    open just before `jobs run` closes it is refused."""
+    store = JobStore(tmp_path / "state.db")
+    veto = store.add_approval(
+        "image", "haru", "fanvue 2027-01-04/day_1/a.jpeg", "2999-01-01T00:00:00+00:00"
+    )
+    store.close_veto(veto)
+
+    assert not store.decide_approval(veto, "rejected", "cli")
+    assert store.decide_approval(veto, "approved", "cli")

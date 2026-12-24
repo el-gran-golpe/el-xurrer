@@ -1403,6 +1403,9 @@ async def run_generate_image(
     forced = approvals.is_rejected(store, approvals.IMAGE, profile.name, subject)
     if forced and payload.output_path.exists():
         payload.output_path.unlink()
+    # An image nobody has to approve is open to a veto until its week's
+    # deadline; after a rejection, the new image is always asked about.
+    veto_until = None if forced else approvals.veto_window(payload.week)
 
     if payload.output_path.exists():
         # Same skip-if-exists as ImageGeneratorService today: cheaper than
@@ -1419,13 +1422,13 @@ async def run_generate_image(
             JobEventKind.IMAGE_REUSED,
         )
     else:
-        # A reviewed image is generated out of its day folder and moved in
-        # only once judged, its approval request already recorded when it
-        # must wait: neither a schedule running meanwhile nor a crash before
-        # the verdict leaves an unreviewed image where `PostingScheduler`
-        # looks.
+        # A reviewed image, or one open to a veto, is generated out of its
+        # day folder and moved in only once judged and its request recorded:
+        # neither a schedule running meanwhile nor a crash before the
+        # verdict leaves an image nobody was asked about where
+        # `PostingScheduler` looks (a rerun would take it as done).
         target = payload.output_path
-        if _reviews_images(platform):
+        if _reviews_images(platform) or veto_until is not None:
             target = target.parent / ".reviewing" / target.name
             target.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -1441,7 +1444,18 @@ async def run_generate_image(
                         with contextlib.suppress(OSError):
                             target.parent.rmdir()
 
-                if reason is None:
+                if reason is None and veto_until is not None:
+                    approvals.request_image_veto(
+                        store,
+                        profile.name,
+                        platform,
+                        payload.week,
+                        payload.output_path,
+                        payload.spec.description,
+                        veto_until,
+                        before_notice=move_into_place,
+                    )
+                elif reason is None:
                     move_into_place()
                 else:
                     approvals.request_image_approval(
@@ -1775,6 +1789,11 @@ async def run_schedule(
     `PostingScheduler`) and, when only future days are left, returns with
     the job back to `pending` and no event recorded, so a periodic caller
     runs it again later without counting a failure.
+
+    Fanvue gets the whole week at once, after which a veto of its images
+    could no longer change it: `jobs serve` (`wait_for_upload_time=False`)
+    leaves the job `pending` while one is open, and `jobs run`, which a
+    human starts, closes them and goes ahead.
     """
     payload: ProfileJob = job.payload
     started_at = datetime.now(timezone.utc)
@@ -1787,15 +1806,32 @@ async def run_schedule(
 
     try:
         with _running(store, job.id):
-            await PostingScheduler(
-                template_profiles=[payload.profile],
-                platform_name=payload.platform,
-                publisher=publisher,
-                weeks={payload.week},
-                job_store=store,
-                wait_for_upload_time=wait_for_upload_time,
-                holds=lambda day_folder: day_folder.name in held(),
-            ).upload()
+            closed = (
+                _settle_week_vetoes(
+                    store, payload, wait_for_vetoes=not wait_for_upload_time
+                )
+                if payload.platform is Platform.FANVUE
+                else []
+            )
+            try:
+                await PostingScheduler(
+                    template_profiles=[payload.profile],
+                    platform_name=payload.platform,
+                    publisher=publisher,
+                    weeks={payload.week},
+                    job_store=store,
+                    wait_for_upload_time=wait_for_upload_time,
+                    holds=lambda day_folder: day_folder.name in held(),
+                ).upload()
+            except BaseException:
+                approvals.reopen_vetoes(
+                    store,
+                    closed,
+                    store.published_days(
+                        payload.profile.name, payload.platform, payload.week
+                    ),
+                )
+                raise
             approvals.release_published_photos(
                 store,
                 payload.profile.name,
@@ -1832,6 +1868,25 @@ async def run_schedule(
         payload.week,
         JobEventKind.SCHEDULE_DONE,
     )
+
+
+def _settle_week_vetoes(
+    store: JobStore, payload: ProfileJob, wait_for_vetoes: bool
+) -> list[dict[str, Any]]:
+    """Before Fanvue gets a week: waits for its open vetoes
+    (`ScheduleWaiting`) unless `wait_for_vetoes` is False, which closes
+    them instead and returns them, so a failed upload can reopen them."""
+    name, platform, week = payload.profile.name, payload.platform, payload.week
+    if not wait_for_vetoes:
+        return approvals.close_week_vetoes(store, name, platform, week)
+    vetoes = approvals.open_week_vetoes(store, name, platform, week)
+    if vetoes:
+        until = max(datetime.fromisoformat(row["veto_until"]) for row in vetoes)
+        raise ScheduleWaiting(
+            f"{name} {platform.value} {week}: {len(vetoes)} image(s) open to a "
+            f"veto until {until.astimezone():%a %d %b %H:%M}"
+        )
+    return []
 
 
 def seed_publications(

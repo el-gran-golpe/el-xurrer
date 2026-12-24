@@ -90,6 +90,18 @@ def _image_review_off(monkeypatch):
     monkeypatch.setattr(settings, "image_review_enabled", False)
 
 
+@pytest.fixture(autouse=True)
+def _veto_off(monkeypatch):
+    """
+    Turns the veto of generated images off (it is on by default), so tests
+    that are not about it do not find a veto request for every image they
+    generate.
+    """
+    from ai_content_pipeline.config import settings
+
+    monkeypatch.setattr(settings, "veto_enabled", False)
+
+
 PROMPTS = {
     "lang": "en",
     "prompts": [

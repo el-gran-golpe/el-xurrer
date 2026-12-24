@@ -168,7 +168,11 @@ CREATE TABLE IF NOT EXISTS approvals (
     decided_at TEXT,
     -- Who answered: 'telegram', 'cli', or 'pipeline' (a request taken back
     -- because what it asked about could not be saved, `approvals.undo`).
-    decided_by TEXT
+    decided_by TEXT,
+    -- Set on a veto (`jobs/approvals.py`): a request that goes ahead on its
+    -- own while it stays pending, and that can be rejected until this ISO
+    -- UTC timestamp. NULL on a request that holds what it is about.
+    veto_until TEXT
 );
 CREATE INDEX IF NOT EXISTS approvals_by_subject ON approvals (kind, profile, subject);
 

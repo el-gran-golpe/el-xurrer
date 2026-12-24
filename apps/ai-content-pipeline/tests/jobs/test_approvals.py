@@ -3,7 +3,7 @@ Human approval of what the pipeline generates (today: arcs). The state lives
 in the jobs DB; Telegram and the CLI only call these commands.
 """
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from conftest import make_chapter, make_chapter_brief, make_week_brief
@@ -490,3 +490,125 @@ def test_a_rejected_image_holds_its_day_until_its_replacement_is_approved(tmp_pa
     }
     approvals.decide(store, second, approve=True, by="cli")
     assert approvals.held_image_days(store, "haru", Platform.META, week_folder) == set()
+
+
+def _vetoable_image(tmp_path, deadline=None):
+    store = _store()
+    week_folder = tmp_path / "2027-03-08"
+    image = week_folder / "day_1" / "pic.jpeg"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"jpeg")
+    approval_id = approvals.request_image_veto(
+        store,
+        "haru",
+        Platform.META,
+        "2027-03-08",
+        image,
+        "A run on the beach",
+        deadline or approvals.veto_deadline("2027-03-08"),
+    )
+    subject = approvals.image_subject(Platform.META, "2027-03-08", image)
+    return store, week_folder, approval_id, subject
+
+
+def test_an_image_open_to_a_veto_goes_ahead_and_holds_nothing(tmp_path):
+    store, week_folder, _, subject = _vetoable_image(tmp_path)
+
+    assert approvals.is_approved(store, approvals.IMAGE, "haru", subject)
+    assert approvals.held_image_days(store, "haru", Platform.META, week_folder) == set()
+    (notice,) = store.unsent_notices()
+    assert notice["photo"] == week_folder / "day_1" / "pic.jpeg"
+    (buttons,) = notice["reply_markup"]["inline_keyboard"]
+    assert [button["text"] for button in buttons] == ["OK", "Veto"]
+    assert "goes ahead on its own unless you veto it before" in notice["text"]
+    assert len(notice["text"]) <= 1024
+
+
+def test_a_veto_before_the_deadline_gets_a_new_image_and_holds_its_day(tmp_path):
+    store, week_folder, approval_id, subject = _vetoable_image(tmp_path)
+
+    decision = approvals.decide(store, approval_id, approve=False, by="telegram")
+
+    assert decision.changed
+    assert "vetoed" in decision.message
+    assert approvals.is_rejected(store, approvals.IMAGE, "haru", subject)
+    assert approvals.held_image_days(store, "haru", Platform.META, week_folder) == {
+        "day_1"
+    }
+
+
+def test_a_veto_after_the_deadline_is_refused(tmp_path):
+    past = datetime.now(timezone.utc) - timedelta(hours=1)
+    store, _, approval_id, subject = _vetoable_image(tmp_path, deadline=past)
+
+    decision = approvals.decide(store, approval_id, approve=False, by="telegram")
+
+    assert not decision.changed
+    assert "can no longer be vetoed" in decision.message
+    assert approvals.is_approved(store, approvals.IMAGE, "haru", subject)
+
+
+def test_pending_lists_open_vetoes_apart_and_leaves_out_expired_ones(tmp_path):
+    store, week_folder, open_id, _ = _vetoable_image(tmp_path)
+    other = week_folder / "day_2" / "pic.jpeg"
+    waiting = approvals.request_image_approval(
+        store, "haru", Platform.META, "2027-03-08", other, "A walk", "Doubtful."
+    )
+    expired = approvals.request_image_veto(
+        store,
+        "haru",
+        Platform.META,
+        "2027-03-08",
+        week_folder / "day_3" / "pic.jpeg",
+        "A swim",
+        datetime.now(timezone.utc) - timedelta(hours=1),
+    )
+
+    text = approvals.pending_text(store)
+
+    assert f"Waiting for your approval:\n- #{waiting} image haru" in text
+    assert f"Going ahead unless you veto them:\n- #{open_id} image haru" in text
+    assert f"#{expired} " not in text
+
+
+def test_the_veto_deadline_is_its_week_monday_minus_the_margin(monkeypatch):
+    monkeypatch.setattr(settings, "veto_deadline_margin_hours", 6)
+
+    assert approvals.veto_deadline("2027-03-08") == datetime(
+        2027, 3, 8
+    ).astimezone() - timedelta(hours=6)
+
+
+def test_a_new_request_for_an_image_open_to_a_veto_deletes_its_photo(tmp_path):
+    store, _, veto, subject = _vetoable_image(tmp_path)
+    (notice,) = store.unsent_notices()
+    store.mark_notice_sent(notice["id"], 11)
+
+    approvals.request_image_approval(
+        store,
+        "haru",
+        Platform.META,
+        "2027-03-08",
+        tmp_path / "2027-03-08" / "day_1" / "pic.jpeg",
+        "A run",
+        "Doubtful.",
+    )
+
+    assert [n["message_id"] for n in store.notices_to_delete()] == [11]
+    assert store.approval(veto)["status"] == "replaced"
+    assert not approvals.is_approved(store, approvals.IMAGE, "haru", subject)
+
+
+def test_a_replan_that_drops_an_image_open_to_a_veto_withdraws_it(tmp_path):
+    store, week_folder, veto, _ = _vetoable_image(tmp_path)
+    (notice,) = store.unsent_notices()
+    store.mark_notice_sent(notice["id"], 11)
+
+    dropped = approvals.withdraw_dropped_images(
+        store, "haru", Platform.META, week_folder, planned=[]
+    )
+
+    assert dropped == [week_folder / "day_1" / "pic.jpeg"]
+    assert store.approval(veto)["status"] == "replaced"
+    assert [n["message_id"] for n in store.notices_to_delete()] == [11]
+    assert store.open_vetoes() == []

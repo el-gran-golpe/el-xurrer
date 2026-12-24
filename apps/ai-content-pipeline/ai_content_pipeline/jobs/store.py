@@ -17,6 +17,8 @@ _NOTICE_COLUMNS_ADDED = {
     "delete_at": "TEXT",
     "deleted_at": "TEXT",
 }
+# Approval columns added after the table was first created.
+_APPROVAL_COLUMNS_ADDED = {"veto_until": "TEXT"}
 # Telegram only lets a bot delete messages younger than 48 hours, so a sent
 # photo is deleted at the latest this long after it was sent.
 PHOTO_MAX_AGE = timedelta(hours=47)
@@ -132,6 +134,7 @@ class JobStore:
 
         self._conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
         self._add_missing_columns("notices", _NOTICE_COLUMNS_ADDED)
+        self._add_missing_columns("approvals", _APPROVAL_COLUMNS_ADDED)
 
         if migrate_jobs:
             self._conn.execute(
@@ -603,18 +606,22 @@ class JobStore:
 
     # --- Approvals (jobs/approvals.py) ---
 
-    def add_approval(self, kind: str, profile: str, subject: str) -> int:
+    def add_approval(
+        self, kind: str, profile: str, subject: str, veto_until: str | None = None
+    ) -> int:
         """A new pending request for one slot; one still pending for the
-        same slot is marked 'replaced', so only the latest waits."""
+        same slot is marked 'replaced', so only the latest waits. With
+        `veto_until` (an ISO timestamp) it is a veto: what it is about goes
+        ahead while it stays pending, and it can be rejected until then."""
         self._conn.execute(
             "UPDATE approvals SET status = 'replaced', decided_at = ? "
             "WHERE kind = ? AND profile = ? AND subject = ? AND status = 'pending'",
             (_now(), kind, profile, subject),
         )
         cursor = self._conn.execute(
-            "INSERT INTO approvals (kind, profile, subject, status, requested_at) "
-            "VALUES (?, ?, ?, 'pending', ?)",
-            (kind, profile, subject, _now()),
+            "INSERT INTO approvals (kind, profile, subject, status, requested_at, "
+            "veto_until) VALUES (?, ?, ?, 'pending', ?, ?)",
+            (kind, profile, subject, _now(), veto_until),
         )
         self._conn.commit()
         assert cursor.lastrowid is not None
@@ -680,21 +687,61 @@ class JobStore:
     def decide_approval(self, approval_id: int, status: str, by: str) -> bool:
         """Records the answer of a pending approval; False when it was
         already answered (or does not exist), so a second tap changes
-        nothing."""
+        nothing, and when it rejects a veto whose deadline has passed. That
+        check is part of the same statement, so a veto `close_veto` closes
+        meanwhile (another process) is never rejected after its week was
+        sent. Every timestamp here is UTC `isoformat()`, which compares as
+        text in time order."""
+        now = _now()
         cursor = self._conn.execute(
             "UPDATE approvals SET status = ?, decided_at = ?, decided_by = ? "
-            "WHERE id = ? AND status = 'pending'",
-            (status, _now(), by, approval_id),
+            "WHERE id = ? AND status = 'pending' AND (? = 'approved' "
+            "OR veto_until IS NULL OR veto_until > ?)",
+            (status, now, by, approval_id, status, now),
         )
         self._conn.commit()
         return cursor.rowcount == 1
 
     def pending_approvals(self) -> list[dict[str, Any]]:
+        """The requests that hold something until they are answered; a veto
+        holds nothing (`open_vetoes`)."""
         rows = self._conn.execute(
             f"SELECT {_APPROVAL_COLUMNS} FROM approvals WHERE status = 'pending' "
-            "ORDER BY id"
+            "AND veto_until IS NULL ORDER BY id"
         ).fetchall()
         return [row for row in map(_approval_row, rows) if row is not None]
+
+    def open_vetoes(self, now: datetime | None = None) -> list[dict[str, Any]]:
+        """The unanswered vetoes whose deadline is still ahead of `now`
+        (default: now)."""
+        now = now or datetime.now(timezone.utc)
+        rows = self._conn.execute(
+            f"SELECT {_APPROVAL_COLUMNS} FROM approvals WHERE status = 'pending' "
+            "AND veto_until IS NOT NULL ORDER BY id"
+        ).fetchall()
+        return [
+            row
+            for row in map(_approval_row, rows)
+            if row is not None and datetime.fromisoformat(row["veto_until"]) > now
+        ]
+
+    def reopen_veto(self, approval_id: int, veto_until: str) -> None:
+        """Gives back its deadline to a veto `close_veto` closed."""
+        self._conn.execute(
+            "UPDATE approvals SET veto_until = ? WHERE id = ? AND status = 'pending'",
+            (veto_until, approval_id),
+        )
+        self._conn.commit()
+
+    def close_veto(self, approval_id: int) -> None:
+        """Moves the deadline of an unanswered veto to now: what it is about
+        went where a veto can no longer change it."""
+        self._conn.execute(
+            "UPDATE approvals SET veto_until = ? "
+            "WHERE id = ? AND status = 'pending' AND veto_until IS NOT NULL",
+            (_now(), approval_id),
+        )
+        self._conn.commit()
 
     def published_since(self, since: str) -> list[dict[str, Any]]:
         """Days that reached `published` at or after `since` (an ISO UTC
@@ -996,12 +1043,14 @@ def _approval_row(row: tuple[Any, ...] | None) -> dict[str, Any] | None:
         "requested_at",
         "decided_at",
         "decided_by",
+        "veto_until",
     )
     return dict(zip(keys, row))
 
 
 _APPROVAL_COLUMNS = (
-    "id, kind, profile, subject, status, requested_at, decided_at, decided_by"
+    "id, kind, profile, subject, status, requested_at, decided_at, decided_by, "
+    "veto_until"
 )
 
 

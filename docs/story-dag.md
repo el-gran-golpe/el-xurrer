@@ -112,6 +112,9 @@ flowchart TD
   again. With `IMAGE_REVIEW_ENABLED` on, each generated Meta image is checked
   by a vision model the same way: a failed one is generated again, and one it
   doubts or fails every time holds its day's post until a human approves it.
+  With `VETO_ENABLED` on, every other image (passed, or Fanvue) is sent to
+  Telegram and goes ahead unless a human vetoes it before its week's deadline;
+  a vetoed one is generated again and the new one waits for an approval.
 - **Isolation.** Platform P's plan only sees the chapter's situation and P's
   own angle, never the arc or the other platform's angle or notes.
 - **What triggers a re-plan.** Only a change in that plan's fingerprint:

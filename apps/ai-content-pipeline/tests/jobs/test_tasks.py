@@ -22,6 +22,8 @@ from conftest import (
     write_persona,
 )
 from ai_content_pipeline.generation.publications_generator import ImageSpec
+from pydantic import SecretStr
+
 from ai_content_pipeline.config import settings
 from ai_content_pipeline.jobs import approvals, tasks
 from ai_content_pipeline.llm.review import ReviewStatus, Verdict
@@ -3486,3 +3488,228 @@ async def test_an_image_is_in_place_before_its_photo_can_be_sent(
     await tasks.run_generate_image(job, store, queue, FakeBackend(), "run1")
 
     assert queued == [True]
+
+
+@pytest.fixture
+def veto_on(monkeypatch):
+    """The veto on, with a Telegram chat to send it to (nothing is sent:
+    no test starts the bot)."""
+    monkeypatch.setattr(settings, "veto_enabled", True)
+    monkeypatch.setattr(settings, "telegram_bot_token", SecretStr("test-token"))
+    monkeypatch.setattr(settings, "telegram_chat_id", 1)
+
+
+@pytest.mark.asyncio
+async def test_an_image_the_reviewer_passes_is_open_to_a_veto_until_its_deadline(
+    profile, store, monkeypatch, image_reviewer, veto_on
+):
+    image_reviewer(_pass())
+    queue = FakeQueue()
+    (job, *_) = await _plan_and_get_image_jobs(profile, store, queue, monkeypatch)
+
+    await tasks.run_generate_image(job, store, queue, FakeBackend(), "run1")
+
+    (veto,) = store.open_vetoes()
+    assert veto["subject"] == approvals.image_subject(
+        Platform.META, WEEK, job.payload.output_path
+    )
+    assert datetime.fromisoformat(veto["veto_until"]) == approvals.veto_deadline(WEEK)
+    (notice,) = store.unsent_notices()
+    assert notice["photo"] == job.payload.output_path
+    assert job.payload.output_path.exists()
+    assert store.pending_approvals() == []
+
+
+@pytest.mark.asyncio
+async def test_a_fanvue_image_is_open_to_a_veto_too(
+    profile, store, monkeypatch, veto_on
+):
+    queue = FakeQueue()
+    (meta_job, *_) = await _plan_and_get_image_jobs(profile, store, queue, monkeypatch)
+    output = (
+        tasks._publications_dir(profile, Platform.FANVUE)
+        / WEEK
+        / "day_1"
+        / meta_job.payload.output_path.name
+    )
+    payload = dataclasses.replace(
+        meta_job.payload, platform=Platform.FANVUE, output_path=output
+    )
+    job = Job(id=tasks._image_job_id(profile, Platform.FANVUE, output), payload=payload)
+    store.create(job.id, JobType.GENERATE_IMAGE, profile.name, Platform.FANVUE)
+    store.init_counter(
+        tasks._group_key(profile, Platform.FANVUE, payload.planning_hash), 2
+    )
+
+    await tasks.run_generate_image(job, store, queue, FakeBackend(), "run1")
+
+    (veto,) = store.open_vetoes()
+    assert veto["subject"] == approvals.image_subject(Platform.FANVUE, WEEK, output)
+    assert store.unsent_notices()[0]["photo"] == output
+
+
+@pytest.mark.asyncio
+async def test_no_veto_is_asked_once_its_week_deadline_has_passed(
+    profile, store, monkeypatch, image_reviewer, veto_on
+):
+    image_reviewer(_pass())
+    # A margin wider than the weeks to WEEK puts its deadline in the past.
+    monkeypatch.setattr(settings, "veto_deadline_margin_hours", 24 * 7 * 20)
+    queue = FakeQueue()
+    (job, *_) = await _plan_and_get_image_jobs(profile, store, queue, monkeypatch)
+
+    await tasks.run_generate_image(job, store, queue, FakeBackend(), "run1")
+
+    assert store.open_vetoes() == []
+    assert store.unsent_notices() == []
+    assert job.payload.output_path.exists()
+
+
+def _fanvue_scheduler(monkeypatch, profile, seen: list) -> None:
+    class FakeScheduler:
+        def __init__(self, **kwargs):
+            seen.append(kwargs)
+
+        async def upload(self) -> None:
+            _publish_all(seen[-1]["job_store"], profile, Platform.FANVUE, WEEK)
+
+    monkeypatch.setattr(tasks, "PostingScheduler", FakeScheduler)
+
+
+def _fanvue_veto(store, profile) -> int:
+    _write_days(profile, Platform.FANVUE, WEEK, 2)
+    image = (
+        tasks._publications_dir(profile, Platform.FANVUE) / WEEK / "day_1" / "a.jpeg"
+    )
+    return approvals.request_image_veto(
+        store,
+        profile.name,
+        Platform.FANVUE,
+        WEEK,
+        image,
+        "A run",
+        approvals.veto_deadline(WEEK),
+    )
+
+
+@pytest.mark.asyncio
+async def test_jobs_serve_schedules_fanvue_only_once_no_veto_is_open(
+    profile, store, monkeypatch, veto_on
+):
+    """Fanvue gets the whole week at once: once scheduled, a veto could no
+    longer change it, so `jobs serve` waits for the week's deadline."""
+    seen: list = []
+    _fanvue_scheduler(monkeypatch, profile, seen)
+    veto = _fanvue_veto(store, profile)
+    job = _schedule_job(profile, Platform.FANVUE)
+    store.create(job.id, JobType.SCHEDULE, profile.name, Platform.FANVUE)
+
+    await tasks.run_schedule(
+        job, store, publisher="cls", run_id="run1", wait_for_upload_time=False
+    )
+
+    assert seen == []
+    assert store.status(job.id) is JobStatus.PENDING
+
+    approvals.decide(store, veto, approve=True, by="cli")
+    await tasks.run_schedule(
+        job, store, publisher="cls", run_id="run2", wait_for_upload_time=False
+    )
+
+    assert len(seen) == 1
+    assert store.status(job.id) is JobStatus.DONE
+
+
+@pytest.mark.asyncio
+async def test_a_fanvue_week_scheduled_by_hand_closes_its_vetoes(
+    profile, store, monkeypatch, veto_on
+):
+    """`jobs run` does not wait (running it is the go-ahead), and a veto
+    after the week went to Fanvue would no longer change it."""
+    seen: list = []
+    _fanvue_scheduler(monkeypatch, profile, seen)
+    veto = _fanvue_veto(store, profile)
+    job = _schedule_job(profile, Platform.FANVUE)
+    store.create(job.id, JobType.SCHEDULE, profile.name, Platform.FANVUE)
+
+    await tasks.run_schedule(job, store, publisher="cls", run_id="run1")
+
+    assert len(seen) == 1
+    assert store.open_vetoes() == []
+    decision = approvals.decide(store, veto, approve=False, by="telegram")
+    assert not decision.changed
+
+
+@pytest.mark.asyncio
+async def test_no_veto_is_asked_without_a_telegram_chat_to_send_it_to(
+    profile, store, monkeypatch, image_reviewer, veto_on
+):
+    """Nobody would see it, and a Fanvue week would wait for it for nothing."""
+    monkeypatch.setattr(settings, "telegram_bot_token", None)
+    image_reviewer(_pass())
+    queue = FakeQueue()
+    (job, *_) = await _plan_and_get_image_jobs(profile, store, queue, monkeypatch)
+
+    await tasks.run_generate_image(job, store, queue, FakeBackend(), "run1")
+
+    assert store.open_vetoes() == []
+    assert job.payload.output_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_vetoed_fanvue_image_is_generated_again_and_holds_its_day(
+    profile, store, monkeypatch, veto_on
+):
+    queue = FakeQueue()
+    (meta_job, *_) = await _plan_and_get_image_jobs(profile, store, queue, monkeypatch)
+    output = (
+        tasks._publications_dir(profile, Platform.FANVUE)
+        / WEEK
+        / "day_1"
+        / meta_job.payload.output_path.name
+    )
+    payload = dataclasses.replace(
+        meta_job.payload, platform=Platform.FANVUE, output_path=output
+    )
+    job = Job(id=tasks._image_job_id(profile, Platform.FANVUE, output), payload=payload)
+    store.create(job.id, JobType.GENERATE_IMAGE, profile.name, Platform.FANVUE)
+    group = tasks._group_key(profile, Platform.FANVUE, payload.planning_hash)
+    store.init_counter(group, 2)
+    await tasks.run_generate_image(job, store, queue, FakeBackend(), "run1")
+    (veto,) = store.open_vetoes()
+    approvals.decide(store, veto["id"], approve=False, by="telegram")
+
+    await tasks.run_generate_image(job, store, queue, FakeBackend(), "run2")
+
+    (request,) = store.pending_approvals()
+    assert request["subject"] == veto["subject"]
+    assert output.exists()
+    week_folder = output.parents[1]
+    assert approvals.held_image_days(
+        store, profile.name, Platform.FANVUE, week_folder
+    ) == {"day_1"}
+
+
+@pytest.mark.asyncio
+async def test_a_fanvue_upload_that_fails_reopens_the_vetoes_it_closed(
+    profile, store, monkeypatch, veto_on
+):
+    """Nothing reached Fanvue, so its week can still be vetoed."""
+
+    class FailingScheduler:
+        def __init__(self, **kwargs):
+            pass
+
+        async def upload(self) -> None:
+            raise RuntimeError("Fanvue is down")
+
+    monkeypatch.setattr(tasks, "PostingScheduler", FailingScheduler)
+    veto = _fanvue_veto(store, profile)
+    job = _schedule_job(profile, Platform.FANVUE)
+    store.create(job.id, JobType.SCHEDULE, profile.name, Platform.FANVUE)
+
+    with pytest.raises(RuntimeError):
+        await tasks.run_schedule(job, store, publisher="cls", run_id="run1")
+
+    assert [row["id"] for row in store.open_vetoes()] == [veto]
+    assert approvals.decide(store, veto, approve=False, by="telegram").changed

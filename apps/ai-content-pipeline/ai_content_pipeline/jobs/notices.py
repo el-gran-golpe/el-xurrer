@@ -183,7 +183,7 @@ def status_text(store: JobStore, today: date) -> str:
     if gpu_line is not None:
         lines.append("")
         lines.append(gpu_line)
-    if store.pending_approvals():
+    if approvals.anything_pending(store):
         lines.append("")
         lines.append(approvals.pending_text(store))
     return fit_message("\n".join(lines))
